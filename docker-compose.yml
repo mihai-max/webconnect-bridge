@@ -1,6 +1,6 @@
 services:
   webconnect-bridge:
-    image: ghcr.io/YOUR_GITHUB_USER/webconnect-bridge:latest
+    image: ghcr.io/mihai-max/webconnect-bridge:latest
     build: .                      # remove to use the published image only
     container_name: webconnect-bridge
     # host networking keeps life simple on Linux: the printer can reach :8080
@@ -10,7 +10,11 @@ services:
       PRINTER_IP: "192.168.0.8"      # your printer
       PROXY_PORT: "8080"
       UI_PORT: "8088"
+      # UI_PASSWORD: "change me"     # ask for a password in the web UI
       # TELNET_PASSWORD: "access"
     volumes:
       - ./data:/data                 # CA, leaf, config - keep it, don't commit it
+    read_only: true                  # only /data is writable
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped

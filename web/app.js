@@ -1,0 +1,198 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const form = $("settings");
+// Server values only fill the form while nobody is editing it.
+let dirty = false;
+
+const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const day = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
+
+function text(node, value) {
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function when(at) {
+  const d = new Date(at * 1000);
+  const today = d.toDateString() === new Date().toDateString();
+  return today ? clock.format(d) : `${day.format(d)}, ${clock.format(d)}`;
+}
+
+function ago(seconds) {
+  if (seconds < 60) return "just now";
+  const units = [[86400, "day"], [3600, "hour"], [60, "minute"]];
+  const [size, unit] = units.find(([s]) => seconds >= s);
+  const n = Math.floor(seconds / size);
+  return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+}
+
+function bytes(n) {
+  if (n < 1000) return `${n} B`;
+  return n < 1e6 ? `${(n / 1e3).toFixed(1)} kB` : `${(n / 1e6).toFixed(1)} MB`;
+}
+
+const tls = (v) => (v === "TLSv1" ? "TLS 1.0" : v.replace("TLSv", "TLS "));
+
+function summary({ printer, link }) {
+  if (printer.state === "unset") {
+    return ["Add your printer to start", "Enter its IP address below. The bridge connects as soon as you save."];
+  }
+  if (printer.state === "checking") {
+    return [`Checking ${printer.ip}`, "This takes one to two minutes."];
+  }
+  if (printer.state === "failed") return ["The printer needs attention", printer.message];
+  if (link.ok === false) {
+    return ["The bridge can’t reach Brother", `The last connection to ${link.host} failed: ${link.error}`];
+  }
+  if (link.ok) return ["Web Connect is working", printer.message];
+  return ["The printer is ready", `${printer.message} Press Web Connect on the printer to test it.`];
+}
+
+function hop(node, state, label) {
+  node.dataset.state = state;
+  text(node.firstElementChild, label);
+}
+
+function render(s) {
+  const { printer, link, traffic } = s;
+  const [headline, detail] = summary(s);
+  text($("headline"), headline);
+  text($("detail"), detail);
+
+  text($("stop-printer"), printer.ip || "No address");
+  text($("stop-brother"), link.host || "Web Connect");
+  hop($("hop-printer"), { unset: "idle", checking: "busy", patched: "ok", failed: "bad" }[printer.state],
+    { unset: "Not set up", checking: "Checking", patched: "Certificate installed", failed: "Not connected" }[printer.state]);
+  if (link.ok === null) hop($("hop-brother"), "idle", "Not used yet");
+  else if (link.ok) hop($("hop-brother"), "ok", `${tls(link.upstream_tls)}, ${ago(s.now - link.at)}`);
+  else hop($("hop-brother"), "bad", `Failed ${ago(s.now - link.at)}`);
+
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const address = `${local ? "bridge-address" : location.hostname}:${s.settings.proxy_port}`;
+  text($("proxy"), address);
+  text($("stop-bridge"), `Port ${s.settings.proxy_port}`);
+  $("proxy-hint").hidden = !local;
+  $("signout").hidden = !s.password;
+  $("check").disabled = printer.state === "unset" || printer.state === "checking";
+  text($("check"), printer.state === "checking" ? "Checking printer" : "Check printer now");
+
+  if (!dirty) {
+    form.printer_ip.value = s.settings.printer_ip;
+    form.watch_seconds.value = s.settings.watch_seconds;
+  }
+
+  const parts = [
+    `${traffic.conns} ${traffic.conns === 1 ? "connection" : "connections"}`,
+    `${bytes(traffic.bytes_down)} received`,
+    `${bytes(traffic.bytes_up)} sent`,
+  ];
+  if (traffic.errors) parts.push(`${traffic.errors} failed`);
+  if (traffic.blocked) parts.push(`${traffic.blocked} blocked`);
+  text($("traffic"), `${parts.join(", ")} since the bridge started`);
+  renderEvents(s.events);
+}
+
+let shown = "";
+function renderEvents(events) {
+  const key = `${events.length}/${events.at(-1)?.at}`;
+  if (key === shown) return;
+  shown = key;
+  $("events").replaceChildren(...events.slice().reverse().map((e) => {
+    const row = document.createElement("tr");
+    const time = document.createElement("td");
+    const what = document.createElement("td");
+    time.textContent = when(e.at);
+    // Event text can come from the network: textContent only, never HTML.
+    what.textContent = e.text;
+    if (e.level === "error") {
+      const tag = document.createElement("b");
+      tag.textContent = "Problem";
+      what.prepend(tag, " ");
+    }
+    row.append(time, what);
+    return row;
+  }));
+}
+
+function message(value, error = false) {
+  text($("form-msg"), value);
+  $("form-msg").classList.toggle("error", error);
+}
+
+async function post(path, body = {}) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (r.status === 401) location.replace("/login");
+  if (!r.ok) throw new Error((await r.json()).error);
+}
+
+const problem = (e) => (e instanceof TypeError ? "The bridge did not answer. Check that it is running." : e.message);
+
+async function refresh() {
+  let r;
+  try {
+    r = await fetch("/status.json");
+    if (r.status === 401) return location.replace("/login");
+    if (!r.ok) throw new Error(`status ${r.status}`);
+  } catch {
+    text($("headline"), "The bridge is not answering");
+    text($("detail"), "Check that the container is running. This page keeps trying.");
+    hop($("hop-printer"), "idle", "Unknown");
+    hop($("hop-brother"), "idle", "Unknown");
+    return;
+  }
+  render(await r.json());
+}
+
+form.addEventListener("input", (e) => {
+  dirty = true;
+  e.target.removeAttribute("aria-invalid");
+  message("");
+});
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const button = form.querySelector("[type=submit]");
+  button.disabled = true;
+  try {
+    await post("/config", { printer_ip: form.printer_ip.value, watch_seconds: form.watch_seconds.value });
+    dirty = false;
+    message(form.printer_ip.value.trim() ? "Settings saved. Checking the printer." : "Settings saved.");
+    await refresh();
+  } catch (err) {
+    const field = /interval/.test(err.message) ? form.watch_seconds : form.printer_ip;
+    if (!(err instanceof TypeError)) {
+      field.setAttribute("aria-invalid", "true");
+      field.focus();
+    }
+    message(problem(err), true);
+  }
+  button.disabled = false;
+});
+
+$("check").addEventListener("click", async () => {
+  message("");
+  try {
+    await post("/check");
+    await refresh();
+  } catch (err) {
+    message(problem(err), true);
+  }
+});
+
+$("signout").addEventListener("click", async () => {
+  try {
+    await post("/logout");
+    location.replace("/login");
+  } catch (err) {
+    message(problem(err), true);
+  }
+});
+
+(async function poll() {
+  if (!document.hidden) await refresh();
+  setTimeout(poll, 3000);
+})();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });

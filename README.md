@@ -2,7 +2,7 @@
 
 Keeping Brother Web Connect alive for older printers that don't support TLS 1.2
 
-[![publish](https://github.com/YOUR_GITHUB_USER/webconnect-bridge/actions/workflows/publish.yml/badge.svg)](https://github.com/YOUR_GITHUB_USER/webconnect-bridge/actions/workflows/publish.yml)
+[![publish](https://github.com/mihai-max/webconnect-bridge/actions/workflows/publish.yml/badge.svg)](https://github.com/mihai-max/webconnect-bridge/actions/workflows/publish.yml)
 
 Keeps **Brother Web Connect** working on old laser MFPs that can only speak TLS 1.0
 (BH-class platform: DCP-9015/9017/9020/9022, HL-3180CDW, MFC-9130/9140/9330/9340).
@@ -21,7 +21,7 @@ It generates its own CA. Nothing from Brother is bundled.
 docker run -d --name webconnect-bridge --network host \
   -e PRINTER_IP=192.168.0.8 \
   -v "$PWD/data:/data" \
-  ghcr.io/YOUR_GITHUB_USER/webconnect-bridge:latest
+  ghcr.io/mihai-max/webconnect-bridge:latest
 ```
 
 Or with compose (also builds locally if you prefer):
@@ -30,10 +30,32 @@ Or with compose (also builds locally if you prefer):
 docker compose up -d
 ```
 
-UI: **http://&lt;host&gt;:8088** — set the printer IP, check state, download the CA.
+UI: **http://&lt;host&gt;:8088** — set the printer IP and see which part of the connection works.
+A new IP is used as soon as you save it, without a restart.
 
 Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:8080`
 (the UI shows the exact string) and press **Web Connect** once.
+
+## Settings
+
+| variable | default | meaning |
+|---|---|---|
+| `PRINTER_IP` | empty | printer address; an address saved in the UI takes precedence |
+| `UI_PASSWORD` | empty | password for the web UI; empty means no login |
+| `UI_PORT` | `8088` | web UI port |
+| `PROXY_PORT` | `8080` | port the printer uses as its proxy |
+| `PROXY_ALLOW` | `brother.com,brother.co.jp` | domains the proxy connects to, subdomains included; `*` allows any host |
+| `UI_HOSTS` | empty | extra host names the UI may be opened under when no password is set |
+| `TELNET_PASSWORD` | `access` | the printer's telnet password |
+
+## Security
+
+- Set `UI_PASSWORD` if other people use your network. Without it, anyone who can reach port 8088 can change the printer address.
+- The UI speaks plain HTTP, so the password crosses your network unencrypted. Put an HTTPS reverse proxy in front if that matters, and don't expose either port to the internet.
+- After five wrong passwords, an address has to wait 30 seconds. Sessions last seven days and end when the container restarts.
+- Without a password, the UI only answers to IP addresses and local names such as `nas` or `nas.local`. Add other names to `UI_HOSTS`.
+- The proxy has no login, because the printer needs to reach it. It only connects to the domains in `PROXY_ALLOW`; anything it blocks appears under Activity.
+- Don't install the bridge's CA on computers or phones. Only the printer needs it.
 
 ## What it does
 
@@ -42,8 +64,8 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | CA + leaf | generated on first start into `/data`; SANs: `moi.bwc.brother.com`, `connections.brother.com`, `ppv.bwc.brother.com`, `mail.bwc.brother.com` |
 | proxy `:8080` | accepts TLS 1.0 + legacy ciphers, re-connects upstream with modern TLS; forwards plain HTTP (the `/certset/` fetch) too |
 | patcher | telnet `23`, `SET USER 640184.571119` **twice**, finds the decrypted cert set in SDRAM, swaps one root slot for our CA (**same length**), reads back and verifies |
-| watcher | re-applies every `watch_seconds` (default 120) — the printer reloads the store from flash at boot |
-| web UI `:8088` | state, traffic counters, event log, CA download, manual re-patch |
+| watcher | re-applies every `watch_seconds` (default 120, set in the UI) — the printer reloads the store from flash at boot |
+| web UI `:8088` | connection status, printer settings, event log, manual check, optional password |
 
 ## How it works
 
@@ -53,7 +75,7 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 4. TLS handshake: bridge presents `CN=moi.bwc.brother.com`, chain to a CA now present in the cached set → accepted → HTTP flows to Brother.
 
 If the printer later shows `06` again (it rebooted and reloaded the genuine store),
-the watcher fixes it within two minutes — or press **patch printer now**.
+the watcher fixes it within two minutes — or press **Check printer now**.
 
 ## Printer quirks encoded here
 
@@ -66,6 +88,15 @@ the watcher fixes it within two minutes — or press **patch printer now**.
 ```sh
 docker build -t webconnect-bridge .
 ```
+
+## Tests
+
+```sh
+pip install "cryptography>=50,<51"
+python -m unittest discover tests
+```
+
+They run against a simulated printer.
 
 ## Publishing
 
@@ -92,4 +123,5 @@ interfaces it exposes.
 
 ## License
 
-MIT — see `LICENSE`.
+MIT, © 2026 Mihai Laudat — see `LICENSE`. The UI font, Archivo, is under the SIL Open Font License
+(`web/archivo-LICENSE.txt`).

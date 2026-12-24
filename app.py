@@ -11,14 +11,18 @@ What it does
    console so the leaf validates: one root slot is replaced by our CA,
    same length so nothing shifts.  The store is reloaded from flash at boot,
    so a watcher re-applies it.
-4. Serves a small web UI with status, the CA download and a manual re-patch.
+4. Serves a small web UI with status, settings and a manual check.  Set
+   UI_PASSWORD to require a login.
 
 No crypto is done "by hand": TLS is Python's ssl, the CA/leaf is `cryptography`.
 """
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import threading
@@ -48,37 +52,76 @@ DEFAULTS = {
     "sans": ["moi.bwc.brother.com", "connections.brother.com",
              "ppv.bwc.brother.com", "mail.bwc.brother.com"],
 }
+MIN_WATCH, MAX_WATCH = 30, 86400
 CFG_PATH = os.path.join(DATA, "config.json")
 
 
-def cfg():
-    c = dict(DEFAULTS)
+CFG_LOCK = threading.Lock()
+
+
+def _csv(name, default):
+    return [h.strip().lower() for h in os.environ.get(name, default).split(",") if h.strip()]
+
+
+UI_PASSWORD = os.environ.get("UI_PASSWORD", "")
+# Extra names the UI may be opened under when no password is set (see host_ok).
+UI_HOSTS = _csv("UI_HOSTS", "")
+# Domains the proxy will connect to, subdomains included.  "*" allows any host.
+PROXY_ALLOW = _csv("PROXY_ALLOW", "brother.com,brother.co.jp")
+
+
+def _saved():
     try:
-        c.update(json.load(open(CFG_PATH)))
-    except Exception:
-        pass
-    return c
+        with open(CFG_PATH) as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cfg():
+    """Current settings: defaults and environment, then whatever the UI saved."""
+    return {**DEFAULTS, **_saved()}
+
+
+def write_private(path, data):
+    """Atomically write a file only the owner can read."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(data)
+    os.replace(tmp, path)
 
 
 def save_cfg(patch):
-    c = cfg()
-    c.update(patch)
-    json.dump(c, open(CFG_PATH, "w"), indent=2)
-    return c
+    # Only UI-edited keys are stored, so environment changes still apply later.
+    with CFG_LOCK:
+        write_private(CFG_PATH, json.dumps({**_saved(), **patch}, indent=2).encode())
 
 
 # ----------------------------------------------------------------- stats -----
-STATS = {"started": time.time(), "conns": 0, "tls": 0, "bytes_up": 0,
-         "bytes_down": 0, "last": "", "errors": 0, "patched": None,
-         "last_patch": "", "events": []}
+STATS = {"started": time.time(), "conns": 0, "tls": 0, "blocked": 0,
+         "bytes_up": 0, "bytes_down": 0, "errors": 0}
+# state: unset | checking | patched | failed
+PRINTER = {"ip": "", "state": "unset", "message": "", "checked_at": None}
+# Last attempt to reach Brother: ok is None until there has been one.
+LINK = {"ok": None, "at": None, "host": "", "printer_tls": "", "upstream_tls": "", "error": ""}
+EVENTS = []
+WAKE = threading.Event()        # set to make the watcher check the printer now
 
 
-def note(msg):
-    line = "%s  %s" % (datetime.now().strftime("%H:%M:%S"), msg)
-    STATS["last"] = line
-    STATS["events"].append(line)
-    del STATS["events"][:-120]
-    print(line, flush=True)
+def clean(text, limit=300):
+    """Printer and proxy clients control parts of the log: keep it one plain line."""
+    text = "".join(ch if ch.isprintable() else "?" for ch in str(text))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def note(msg, level="info"):
+    msg = clean(msg)
+    EVENTS.append({"at": time.time(), "level": level, "text": msg})
+    del EVENTS[:-120]
+    print("%s  %s" % (datetime.now().strftime("%H:%M:%S"), msg), flush=True)
 
 
 # ---------------------------------------------------------------- certs -----
@@ -88,6 +131,11 @@ def ensure_certs(c):
     leaf_p = os.path.join(DATA, "leaf.pem")          # leaf + CA chain
     leaf_key_p = os.path.join(DATA, "leaf.key")
     if all(os.path.exists(p) for p in (ca_key_p, ca_pem_p, leaf_p, leaf_key_p)):
+        for p in (ca_key_p, leaf_key_p):        # earlier versions left these readable
+            try:
+                os.chmod(p, 0o600)
+            except OSError as e:
+                note("could not restrict %s: %s" % (p, e.strerror), "error")
         return ca_pem_p, leaf_p, leaf_key_p
 
     now = datetime.now(timezone.utc)
@@ -117,13 +165,13 @@ def ensure_certs(c):
             .sign(ca_key, hashes.SHA256()))
 
     pem = serialization.Encoding.PEM
-    open(ca_key_p, "wb").write(ca_key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
-                                                    serialization.NoEncryption()))
-    open(ca_pem_p, "wb").write(ca.public_bytes(pem))
-    open(leaf_key_p, "wb").write(leaf_key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
-                                                        serialization.NoEncryption()))
+    write_private(ca_key_p, ca_key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
+                                                 serialization.NoEncryption()))
+    write_private(ca_pem_p, ca.public_bytes(pem))
+    write_private(leaf_key_p, leaf_key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
+                                                     serialization.NoEncryption()))
     # chain: leaf first, then CA (some stacks need the issuer in the handshake)
-    open(leaf_p, "wb").write(leaf.public_bytes(pem) + ca.public_bytes(pem))
+    write_private(leaf_p, leaf.public_bytes(pem) + ca.public_bytes(pem))
     note("generated CA + leaf for moi.bwc.brother.com")
     return ca_pem_p, leaf_p, leaf_key_p
 
@@ -132,75 +180,129 @@ def ensure_certs(c):
 HEX = re.compile(rb"^([0-9A-Fa-f]{8}):\s((?:[0-9A-Fa-f]{2} ){1,16})")
 
 
-def read_head(s, limit=8192):
+MAX_CONNS = 64
+IDLE_SECONDS = 300
+CONN_SLOTS = threading.BoundedSemaphore(MAX_CONNS)
+
+
+def read_head(s, limit=8192, seconds=30):
     d = b""
-    while b"\r\n\r\n" not in d and len(d) < limit:
+    end = time.monotonic() + seconds
+    while b"\r\n\r\n" not in d and len(d) < limit and time.monotonic() < end:
         try:
             b = s.recv(1024)
-        except Exception:
-            return d
+        except OSError:
+            break
         if not b:
-            return d
+            break
         d += b
     return d
 
 
-def pump(src, dst, updown):
+def host_allowed(host):
+    host = (host or "").lower().rstrip(".")
+    return bool(host) and any(a == "*" or host == a or host.endswith("." + a) for a in PROXY_ALLOW)
+
+
+def pump(src, dst, key, shared):
     while True:
         try:
             d = src.recv(8192)
-        except Exception:
-            return
+        except TimeoutError:
+            # one direction may be quiet while the other is busy (a long scan upload)
+            if shared["client_done"] or time.monotonic() - shared["active"] > IDLE_SECONDS:
+                return
+            continue
+        except (OSError, ValueError):
+            break
         if not d:
-            return
-        STATS["bytes_up" if updown else "bytes_down"] += len(d)
+            break
+        shared["active"] = time.monotonic()
+        STATS[key] += len(d)
         try:
             dst.sendall(d)
-        except Exception:
-            return
+        except (OSError, ValueError):
+            break
+    if key == "bytes_up":
+        shared["client_done"] = True
+
+
+def relay(client, up):
+    for s in (client, up):
+        s.settimeout(30)
+    shared = {"active": time.monotonic(), "client_done": False}
+    threading.Thread(target=pump, args=(client, up, "bytes_up", shared), daemon=True).start()
+    pump(up, client, "bytes_down", shared)
 
 
 def handle(conn, ctx):
+    socks = [conn]
     try:
+        conn.settimeout(30)
         head = read_head(conn)
-        if not head:
-            conn.close(); return
-        line = head.split(b"\r\n")[0].decode("latin-1")
-        if line.upper().startswith("CONNECT"):
-            host = line.split()[1].split(":")[0]
-            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            t = ctx.wrap_socket(conn, server_side=True)
-            STATS["tls"] += 1
-            try:
-                peer = t.version()
-            except Exception:
-                peer = "?"
-            up = ssl.create_default_context().wrap_socket(
-                socket.create_connection((host, 443), 10), server_hostname=host)
-            note("TLS %s -> %s (modern TLS ok)" % (peer, host))
-            threading.Thread(target=pump, args=(t, up, True), daemon=True).start()
-            pump(up, t, False)
-        else:
-            url = line.split()[1]
-            host = urlsplit(url).hostname
+        parts = head.split(b"\r\n")[0].decode("latin-1").split()
+        if len(parts) < 2:
+            return
+        method, target = parts[0].upper(), parts[1]
+        tunnel = method == "CONNECT"
+        try:
+            url = urlsplit("//" + target if tunnel else target)
+            host, port = url.hostname, url.port or (443 if tunnel else 80)
+        except ValueError:
+            host, port = None, 0
+        if not host_allowed(host) or port != (443 if tunnel else 80):
+            STATS["blocked"] += 1
+            note("blocked %s %s (not in PROXY_ALLOW)" % (method, target), "error")
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        if not tunnel:
             up = socket.create_connection((host, 80), 10)
+            socks.append(up)
             up.sendall(head)
-            note("HTTP %s" % url)
-            threading.Thread(target=pump, args=(conn, up, True), daemon=True).start()
-            pump(up, conn, False)
+            note("HTTP %s" % target)
+            relay(conn, up)
+            return
+        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        client = ctx.wrap_socket(conn, server_side=True)
+        socks.append(client)
+        STATS["tls"] += 1
+        seen = {"at": time.time(), "host": host, "printer_tls": client.version() or "",
+                "upstream_tls": "", "error": ""}
+        try:
+            raw = socket.create_connection((host, 443), 10)
+            socks.append(raw)
+            up = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+            socks.append(up)
+        except OSError as e:
+            LINK.update(seen, ok=False, error=clean(e, 160))
+            raise
+        LINK.update(seen, ok=True, upstream_tls=up.version() or "")
+        note("%s from the printer, %s to %s" % (LINK["printer_tls"], LINK["upstream_tls"], host))
+        relay(client, up)
     except Exception as e:
         STATS["errors"] += 1
-        note("conn error: %r" % (e,))
+        note("connection error: %r" % (e,), "error")
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        for s in reversed(socks):
+            try:
+                # close() alone leaves the connection up while the other pump is reading
+                socket.socket.shutdown(s, socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
 
 
-def proxy_loop(c, ca_pem, leaf_p, leaf_key):
+def serve_client(conn, ctx):
+    try:
+        handle(conn, ctx)
+    finally:
+        CONN_SLOTS.release()
+
+
+def proxy_loop(c, leaf_p, leaf_key):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.set_ciphers("ALL:@SECLEVEL=0")          # old printer: TLS 1.0 + SHA1 ciphers
+    # old printer: TLS 1.0 + SHA1 ciphers, but never anonymous or unencrypted ones
+    ctx.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0")
     ctx.minimum_version = ssl.TLSVersion.TLSv1
     ctx.load_cert_chain(leaf_p, leaf_key)
     srv = socket.socket()
@@ -210,14 +312,22 @@ def proxy_loop(c, ca_pem, leaf_p, leaf_key):
     note("proxy listening on :%d" % c["proxy_port"])
     while True:
         conn, _ = srv.accept()
+        if not CONN_SLOTS.acquire(blocking=False):
+            conn.close()
+            continue
         STATS["conns"] += 1
-        threading.Thread(target=handle, args=(conn, ctx), daemon=True).start()
+        threading.Thread(target=serve_client, args=(conn, ctx), daemon=True).start()
 
 
 # -------------------------------------------------------------- printer -----
+TELNET_PORT = 23
+
+
 class Console:
+    MAX_REPLY = 1 << 20
+
     def __init__(self, ip, password, code):
-        self.s = socket.create_connection((ip, 23), timeout=8)
+        self.s = socket.create_connection((ip, TELNET_PORT), timeout=8)
         self.s.settimeout(0.6)
         self._read(1.0)
         self.s.sendall(b"\r\n"); self._read(0.8)
@@ -228,8 +338,9 @@ class Console:
     def _read(self, t=0.8):
         time.sleep(t)
         out = b""
+        end = time.monotonic() + 15
         try:
-            while True:
+            while len(out) < self.MAX_REPLY and time.monotonic() < end:
                 d = self.s.recv(65536)
                 if not d:
                     break
@@ -277,161 +388,329 @@ def find_slot(blob, slot_name):
     return "none", None, None
 
 
+class Superseded(Exception):
+    """The printer address changed while the old one was being checked."""
+
+
 def patch_printer(c, ca_pem_path):
     ip = c["printer_ip"]
-    if not ip:
-        return False, "no printer IP set"
-    ca = open(ca_pem_path, "rb").read().strip()
+    with open(ca_pem_path, "rb") as f:
+        ca = f.read().strip()
     blob = b""
     con = Console(ip, c["telnet_password"], c["debug_code"])
     try:
         a, hi, step = c["store_lo"], c["store_hi"], 0x8000
         while a < hi:
+            if cfg()["printer_ip"] != ip:       # never checked once writing has begun
+                raise Superseded
             n = min(step, hi - a)
             d = con.dump(a, n)
             blob += d if len(d) == n else b"\x00" * n
             a += n
         state, off, L = find_slot(blob, c["slot_name"])
         if state == "patched":
-            STATS["patched"] = True; STATS["last_patch"] = "already"
-            return True, "already patched"
+            return True, "The bridge certificate is installed."
         if state != "slot":
-            return False, "cert store not found in %#x..%#x" % (c["store_lo"], c["store_hi"])
+            return False, ("The printer answered, but its certificate store was not found in memory. "
+                           "This model or firmware may not be supported.")
         addr = c["store_lo"] + off
         if len(ca) > L:
-            return False, "CA (%d B) larger than slot (%d B)" % (len(ca), L)
+            return False, "The bridge certificate (%d B) does not fit the slot (%d B)." % (len(ca), L)
         new = ca + b"\n" * (L - len(ca))
         con.put(addr, new)
-        got = con.dump(addr, L)
-        ok = got == new
-        STATS["patched"] = ok
-        STATS["last_patch"] = "ok %s" % datetime.now().strftime("%H:%M:%S")
-        note("patched slot %#x (%d B): %s" % (addr, L, "verified" if ok else "MISMATCH"))
-        return ok, ("patched %#x, verified" % addr) if ok else "write mismatch"
+        ok = con.dump(addr, L) == new
+        note("patched slot %#x (%d B): %s" % (addr, L, "verified" if ok else "MISMATCH"),
+             "info" if ok else "error")
+        if ok:
+            return True, "The bridge certificate is installed."
+        return False, "The certificate was written but did not read back correctly. Restart the printer."
     finally:
         con.close()
 
 
-def watcher(c, ca_pem_path):
+def check_printer(ca_pem_path):
+    """One pass with the settings as they are now, including any UI change."""
+    c = cfg()
+    ip = c["printer_ip"]
+    if not ip:
+        PRINTER.update(ip="", state="unset", message="", checked_at=None)
+        return
+    if ip != PRINTER["ip"] or PRINTER["state"] == "unset":
+        PRINTER.update(ip=ip, state="checking", message="", checked_at=None)
+    before = PRINTER["state"], PRINTER["message"]
+    try:
+        ok, msg = patch_printer(c, ca_pem_path)
+    except Superseded:
+        WAKE.set()
+        return
+    except OSError:
+        ok, msg = False, ("No answer on the telnet port (23). Check the address, "
+                          "and that the printer is on and awake.")
+    except Exception as e:
+        ok, msg = False, "The check failed: %s" % clean(repr(e), 160)
+    if cfg()["printer_ip"] != ip:               # changed during the last step
+        WAKE.set()
+        return
+    state = "patched" if ok else "failed"
+    PRINTER.update(state=state, message=msg, checked_at=time.time())
+    if (state, msg) != before:                  # log changes, not every repeat
+        note("%s: %s" % (ip, msg), "info" if ok else "error")
+
+
+def watcher(ca_pem_path):
     while True:
+        WAKE.clear()
         try:
-            if c["printer_ip"]:
-                ok, msg = patch_printer(c, ca_pem_path)
-                if not ok:
-                    note("watcher: " + msg)
+            check_printer(ca_pem_path)
         except Exception as e:
             STATS["errors"] += 1
-            note("watcher error: %r" % (e,))
-        time.sleep(max(30, int(c["watch_seconds"])))
+            note("watcher error: %r" % (e,), "error")
+        WAKE.wait(max(MIN_WATCH, int(cfg()["watch_seconds"])))
 
 
 # ------------------------------------------------------------------ web -----
-PAGE = """<!doctype html><html><head><meta charset=utf-8>
-<title>webconnect-bridge</title><style>
-body{background:#0f1317;color:#dfe7ee;font:13px/1.5 ui-monospace,Consolas,monospace;margin:0;padding:24px}
-h1{font-size:16px;margin:0 0 16px;color:#fff}
-.card{background:#141b22;border:1px solid #2b3641;border-radius:8px;padding:16px;margin-bottom:14px}
-.k{color:#8b98a5;display:inline-block;width:190px}
-.ok{color:#3fb950}.bad{color:#f0883e}.muted{color:#8b98a5}
-input{background:#0d1117;border:1px solid #2b3641;color:#dfe7ee;padding:5px 8px;border-radius:5px}
-button{background:#2f81f7;border:0;color:#fff;padding:6px 12px;border-radius:5px;cursor:pointer}
-pre{white-space:pre-wrap;color:#8b98a5;margin:0}
-a{color:#58a6ff}
-</style></head><body>
-<h1>webconnect-bridge &mdash; Brother Web Connect bridge</h1>
-<div class=card id=st>loading&hellip;</div>
-<div class=card>
- <form method=post action=/config>
-  <div><span class=k>Printer IP</span><input name=printer_ip value="__IP__" placeholder="192.168.0.8"></div>
-  <div><span class=k>Re-patch every (s)</span><input name=watch_seconds value="__WATCH__" size=6></div>
-  <p class=muted>Point the printer's proxy at this host:__PROXY__ (Network &rarr; Protocol &rarr; Proxy).</p>
-  <button>save</button>
- </form>
-</div>
-<div class=card>
- <span class=k>Root CA</span><a href=/ca.pem>download ca.pem</a> &mdash; import it if you want, the bridge patches the printer itself
- <div style="margin-top:10px"><form method=post action=/patch style="display:inline"><button>patch printer now</button></form></div>
-</div>
-<div class=card><span class=k>Events</span><pre id=ev></pre></div>
-<script>
-async function tick(){
- const r=await fetch('/status.json');const s=await r.json();
- const p=s.patched===true?'<span class=ok>patched</span>':(s.patched===false?'<span class=bad>not patched</span>':'<span class=muted>unknown</span>');
- document.getElementById('st').innerHTML=
-  '<div><span class=k>state</span>'+p+'</div>'+
-  '<div><span class=k>connections</span>'+s.conns+' ('+s.tls+' TLS)</div>'+
-  '<div><span class=k>traffic</span>'+s.bytes_down+' B down / '+s.bytes_up+' B up</div>'+
-  '<div><span class=k>errors</span>'+s.errors+'</div>'+
-  '<div><span class=k>uptime</span>'+s.uptime+' s</div>'+
-  '<div><span class=k>last</span>'+ (s.last||'-') +'</div>';
- document.getElementById('ev').textContent=(s.events||[]).slice(-18).join('\\n');
-}
-tick();setInterval(tick,3000);
-</script></body></html>"""
+WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+STATIC = {"/style.css": "text/css; charset=utf-8",
+          "/app.js": "text/javascript; charset=utf-8",
+          "/login.js": "text/javascript; charset=utf-8",
+          "/archivo.woff2": "font/woff2"}
+MAX_BODY = 4096
+COOKIE = "webconnect_session"
+SESSION_SECONDS = 7 * 86400
+LOCAL_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".fritz.box")
+HOSTNAME = re.compile(r"(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                      r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+
+
+class Sessions:
+    """Login sessions plus a brake on password guessing, all in memory."""
+    TRIES, LOCK_SECONDS = 5, 30
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.tokens = {}
+        self.fails = {}
+
+    def login(self, password, ip):
+        """Returns (token, seconds to wait); both empty means a wrong password."""
+        now = time.monotonic()
+        with self.lock:
+            self.fails = {k: v for k, v in self.fails.items() if v[1] > now}
+            count, until = self.fails.get(ip, (0, 0))
+            if count >= self.TRIES:
+                return None, int(until - now) + 1
+            if not hmac.compare_digest(hashlib.sha256(password.encode()).digest(),
+                                       hashlib.sha256(UI_PASSWORD.encode()).digest()):
+                self.fails[ip] = (count + 1, now + self.LOCK_SECONDS)
+                return None, 0
+            self.fails.pop(ip, None)
+            self.tokens = {k: v for k, v in self.tokens.items() if v > now}
+            token = secrets.token_urlsafe(32)
+            self.tokens[token] = now + SESSION_SECONDS
+            return token, 0
+
+    def valid(self, token):
+        with self.lock:
+            return self.tokens.get(token, 0) > time.monotonic()
+
+    def drop(self, token):
+        with self.lock:
+            self.tokens.pop(token, None)
+
+
+SESSIONS = Sessions()
+
+
+def host_ok(header):
+    """Without a password, refuse public names: a web page could otherwise point its
+    own domain at this machine (DNS rebinding) and use the UI from a visitor's browser."""
+    try:
+        name = (urlsplit("//" + header).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return bool(name) and ("." not in name or name.endswith(LOCAL_SUFFIXES) or name in UI_HOSTS)
+
+
+def parse_settings(form):
+    """Validated settings from the UI; raises ValueError with a message for the user."""
+    ip = form.get("printer_ip")
+    ip = ip.strip() if isinstance(ip, str) else ""
+    if ip:
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            # all-numeric names are mistyped addresses, not hostnames
+            if not HOSTNAME.fullmatch(ip) or re.fullmatch(r"[0-9.]+", ip):
+                raise ValueError("Enter an address like 192.168.0.8.") from None
+    watch = str(form.get("watch_seconds", "")).strip()
+    if not re.fullmatch(r"[0-9]{1,6}", watch) or not MIN_WATCH <= int(watch) <= MAX_WATCH:
+        raise ValueError("Enter a check interval from %d to %d seconds." % (MIN_WATCH, MAX_WATCH))
+    return {"printer_ip": ip, "watch_seconds": int(watch)}
 
 
 class UI(BaseHTTPRequestHandler):
+    server_version = "webconnect-bridge"
+    sys_version = ""
+    timeout = 15
+
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8"):
+    def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=()):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+                         "img-src data:; connect-src 'self'; form-action 'self'; "
+                         "base-uri 'none'; frame-ancestors 'none'")
+        for k, v in headers:
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(b)
 
+    def _json(self, code, obj, headers=()):
+        self._send(code, json.dumps(obj), "application/json", headers)
+
+    def _file(self, name, ctype="text/html; charset=utf-8"):
+        with open(os.path.join(WEB, name), "rb") as f:
+            self._send(200, f.read(), ctype)
+
+    def _token(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == COOKIE:
+                return v
+        return ""
+
+    def _authed(self):
+        return not UI_PASSWORD or SESSIONS.valid(self._token())
+
+    def _host_ok(self):
+        if UI_PASSWORD or host_ok(self.headers.get("Host", "")):
+            return True
+        self._send(421, "This name is not allowed. Open the bridge by its IP address, "
+                        "add the name to UI_HOSTS, or set UI_PASSWORD.")
+        return False
+
+    def _same_origin(self):
+        site = self.headers.get("Sec-Fetch-Site")
+        if site:
+            return site == "same-origin"
+        origin = self.headers.get("Origin")
+        return origin is None or urlsplit(origin).netloc == self.headers.get("Host")
+
+    def _body(self):
+        """The JSON object sent, or None after an error response."""
+        if self.headers.get_content_type() != "application/json":
+            self._json(415, {"error": "Send JSON."})
+            return None
+        size = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,9}", size) or int(size) > MAX_BODY:
+            self._json(413, {"error": "The request is too large."})
+            return None
+        try:
+            form = json.loads(self.rfile.read(int(size)) or b"{}")
+            if isinstance(form, dict):
+                return form
+        except (ValueError, RecursionError):
+            pass
+        self._json(400, {"error": "The request is not valid JSON."})
+        return None
+
     def do_GET(self):
-        c = cfg()
-        if self.path.startswith("/status.json"):
-            s = dict(STATS)
-            s["uptime"] = int(time.time() - STATS["started"])
-            return self._send(200, json.dumps(s), "application/json")
-        if self.path.startswith("/ca.pem"):
-            try:
-                return self._send(200, open(os.path.join(DATA, "ca.pem"), "rb").read(),
-                                  "application/x-pem-file")
-            except Exception:
-                return self._send(404, "no CA yet")
-        if self.path.startswith("/events"):
-            return self._send(200, "\n".join(STATS["events"]), "text/plain")
-        page = (PAGE.replace("__IP__", c["printer_ip"] or "")
-                    .replace("__WATCH__", str(c["watch_seconds"]))
-                    .replace("__PROXY__", str(c["proxy_port"])))
-        self._send(200, page)
+        path = self.path.split("?")[0]
+        if path == "/healthz":
+            return self._send(200, "ok")
+        if not self._host_ok():
+            return
+        if path in STATIC:
+            return self._file(path[1:], STATIC[path])
+        if path == "/login":
+            if self._authed():
+                return self._send(303, headers=[("Location", "/")])
+            return self._file("login.html")
+        if not self._authed():
+            if path == "/":
+                return self._send(303, headers=[("Location", "/login")])
+            return self._json(401, {"error": "Sign in first."})
+        if path == "/":
+            return self._file("index.html")
+        if path == "/status.json":
+            c = cfg()
+            return self._json(200, {
+                "now": time.time(), "uptime": int(time.time() - STATS["started"]),
+                "printer": PRINTER, "link": LINK, "traffic": STATS, "events": list(EVENTS),
+                "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
+                "password": bool(UI_PASSWORD)})
+        if path == "/ca.pem":
+            with open(os.path.join(DATA, "ca.pem"), "rb") as f:
+                return self._send(200, f.read(), "application/x-pem-file",
+                                  [("Content-Disposition", 'attachment; filename="ca.pem"')])
+        self._send(404, "Not found")
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(n).decode()
-        form = {}
-        for kv in body.split("&"):
-            if "=" in kv:
-                k, v = kv.split("=", 1)
-                form[k.replace("+", " ")] = v.replace("+", " ").replace("%2F", "/")
-        if self.path.startswith("/config"):
-            save_cfg({"printer_ip": form.get("printer_ip", "").strip(),
-                      "watch_seconds": int(form.get("watch_seconds") or 120)})
-            note("config saved: printer %s" % form.get("printer_ip", ""))
-        elif self.path.startswith("/patch"):
-            c = cfg()
+        if not self._host_ok():
+            return
+        if not self._same_origin():
+            return self._json(403, {"error": "Cross-site request refused."})
+        form = self._body()
+        if form is None:
+            return
+        if self.path == "/login" and UI_PASSWORD:
+            token, wait = SESSIONS.login(str(form.get("password", "")), self.client_address[0])
+            if wait:
+                return self._json(429, {"error": "Too many attempts. Try again in %d seconds." % wait},
+                                  [("Retry-After", str(wait))])
+            if not token:
+                note("wrong UI password from %s" % self.client_address[0], "error")
+                return self._json(401, {"error": "That password is wrong."})
+            return self._json(200, {}, [("Set-Cookie", "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict"
+                                         % (COOKIE, token, SESSION_SECONDS))])
+        if not self._authed():
+            return self._json(401, {"error": "Sign in first."})
+        if self.path == "/logout":
+            SESSIONS.drop(self._token())
+            return self._json(200, {}, [("Set-Cookie", COOKIE + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+        if self.path == "/config":
             try:
-                ok, msg = patch_printer(c, os.path.join(DATA, "ca.pem"))
-                note("manual patch: " + msg)
-            except Exception as e:
-                note("manual patch failed: %r" % (e,))
-        self.send_response(303)
-        self.send_header("Location", "/")
-        self.end_headers()
+                new = parse_settings(form)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            save_cfg(new)
+            if new["printer_ip"] != PRINTER["ip"]:
+                PRINTER.update(ip=new["printer_ip"], message="", checked_at=None,
+                               state="checking" if new["printer_ip"] else "unset")
+            note("settings saved: printer %s" % (new["printer_ip"] or "unset"))
+            WAKE.set()
+            return self._json(200, {})
+        if self.path == "/check":
+            if not cfg()["printer_ip"]:
+                return self._json(400, {"error": "Save the printer's address first."})
+            PRINTER["state"] = "checking"
+            WAKE.set()
+            return self._json(200, {})
+        self._json(404, {"error": "Not found"})
 
 
 def main():
     c = cfg()
     ca_pem, leaf_p, leaf_key = ensure_certs(c)
-    threading.Thread(target=proxy_loop, args=(c, ca_pem, leaf_p, leaf_key), daemon=True).start()
-    threading.Thread(target=watcher, args=(c, ca_pem), daemon=True).start()
+    threading.Thread(target=proxy_loop, args=(c, leaf_p, leaf_key), daemon=True).start()
+    threading.Thread(target=watcher, args=(ca_pem,), daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", c["ui_port"]), UI)
-    note("web UI on :%d  (printer %s)" % (c["ui_port"], c["printer_ip"] or "unset"))
+    note("web UI on :%d  (printer %s, password %s)" % (
+        c["ui_port"], c["printer_ip"] or "unset", "on" if UI_PASSWORD else "off"))
     srv.serve_forever()
 
 

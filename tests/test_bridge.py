@@ -1,0 +1,389 @@
+"""Run with: python -m unittest discover tests"""
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import warnings
+from unittest import mock
+
+TMP = tempfile.TemporaryDirectory()
+os.environ.update(DATA_DIR=TMP.name, PRINTER_IP="", UI_PASSWORD="")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+warnings.simplefilter("ignore", DeprecationWarning)
+import app  # noqa: E402
+from cryptography import x509  # noqa: E402
+from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
+from cryptography.x509.oid import NameOID  # noqa: E402
+
+LO = 0x4A600000
+app.DEFAULTS.update(store_lo=LO, store_hi=LO + 0x2000)
+
+
+def wait_for(check, seconds=20):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def fast_read(self, t=0.8):
+    self.s.settimeout(0.05 if t else 0.001)
+    out = b""
+    try:
+        while d := self.s.recv(65536):
+            out += d
+    except OSError:
+        pass
+    return out.decode("latin-1")
+
+
+def old_root():
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "GlobalSign nv-sa " + "x" * 40),
+                      x509.NameAttribute(NameOID.COMMON_NAME, "GlobalSign Root CA")])
+    now = app.datetime.now(app.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(1).not_valid_before(now)
+            .not_valid_after(now + app.timedelta(days=9))
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+            .sign(key, hashes.SHA256()))
+    return cert.public_bytes(serialization.Encoding.PEM).strip()
+
+
+class FakePrinter:
+    """Speaks just enough of the debug console: Dump and Modify on a block of memory."""
+
+    def __init__(self, ip, port):
+        self.connections = 0
+        self.mem = bytearray(0x2000)
+        cert = old_root()
+        self.mem[0x103:0x103 + len(cert)] = cert
+        self.srv = socket.create_server((ip, port))
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self.talk, args=(conn,), daemon=True).start()
+
+    def talk(self, conn):
+        with conn, conn.makefile("rb") as f:
+            for line in iter(lambda: self.line(f), None):
+                m = re.match(rb"Dump (\w+) (\w+)", line)
+                if m:
+                    a, n = int(m[1], 16) - LO, int(m[2], 16)
+                    conn.sendall(b"".join(
+                        b"%08X: %s  ....\r\n" % (LO + i, b"".join(b"%02x " % x for x in self.mem[i:min(i + 16, a + n)]))
+                        for i in range(a, a + n, 16)))
+                m = re.match(rb"Modify (\w+) (\w+) byte", line)
+                if m:
+                    self.mem[int(m[1], 16) - LO] = int(m[2], 16)
+
+    @staticmethod
+    def line(f):
+        out = b""
+        while (c := f.read(1)) not in (b"\r", b"\n"):
+            if not c:
+                return None
+            out += c
+        return out
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ca, cls.leaf, cls.key = app.ensure_certs(app.cfg())
+        cls.ui = app.ThreadingHTTPServer(("127.0.0.1", 0), app.UI)
+        cls.port = cls.ui.server_address[1]
+        threading.Thread(target=cls.ui.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ui.shutdown()
+        cls.ui.server_close()
+
+    def setUp(self):
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(app, "SESSIONS", app.Sessions()).start()
+        app.save_cfg({"printer_ip": "", "watch_seconds": 120})
+        app.PRINTER.update(ip="", state="unset", message="", checked_at=None)
+
+    def req(self, method, path, body=None, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        h = {k.replace("_", "-"): v for k, v in headers.items()}
+        if body is not None:
+            h.setdefault("Content-Type", "application/json")
+            body = body if isinstance(body, (str, bytes)) else json.dumps(body)
+        c.request(method, path, body, h)
+        r = c.getresponse()
+        r.body = r.read()
+        c.close()
+        return r
+
+
+class Printer(Base):
+    def setUp(self):
+        super().setUp()
+        mock.patch.object(app.Console, "_read", fast_read).start()
+
+    def start_watcher(self):
+        """The real loop, stopped at the end of the test."""
+        class Stop(BaseException):
+            pass
+        done = False
+        real = app.check_printer
+
+        def check(path):
+            if done:
+                raise Stop
+            real(path)
+        mock.patch.object(app, "check_printer", check).start()
+
+        def run():
+            try:
+                app.watcher(self.ca)
+            except Stop:
+                pass
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        def stop():
+            nonlocal done
+            done = True
+            app.WAKE.set()
+            t.join(10)
+        self.addCleanup(stop)
+
+    def test_new_address_from_ui_is_used_at_once(self):
+        a = FakePrinter("127.0.0.2", 0)
+        port = a.srv.getsockname()[1]
+        b = FakePrinter("127.0.0.3", port)
+        mock.patch.object(app, "TELNET_PORT", port).start()
+        self.start_watcher()
+        for ip, printer in (("127.0.0.2", a), ("127.0.0.3", b)):
+            self.assertEqual(self.req("POST", "/config", {"printer_ip": ip, "watch_seconds": 86400}).status, 200)
+            self.assertTrue(wait_for(lambda: app.PRINTER["ip"] == ip and app.PRINTER["state"] == "patched"), app.PRINTER)
+            with open(self.ca, "rb") as f:
+                self.assertIn(f.read().strip(), bytes(printer.mem))
+        self.assertEqual(a.connections, 1)
+        # a second check recognises our certificate and writes nothing
+        before = bytes(b.mem)
+        self.assertEqual(self.req("POST", "/check", {}).status, 200)
+        self.assertTrue(wait_for(lambda: b.connections == 2 and app.PRINTER["state"] == "patched"))
+        self.assertEqual(before, bytes(b.mem))
+
+    def test_change_during_scan_abandons_old_printer(self):
+        a = FakePrinter("127.0.0.2", 0)
+        mock.patch.object(app, "TELNET_PORT", a.srv.getsockname()[1]).start()
+        app.save_cfg({"printer_ip": "127.0.0.2"})
+        before = bytes(a.mem)
+        dump = app.Console.dump
+
+        def change(con, addr, size):
+            app.save_cfg({"printer_ip": "127.0.0.9"})
+            return dump(con, addr, size)
+        mock.patch.object(app.Console, "dump", change).start()
+        mock.patch.dict(app.DEFAULTS, store_hi=LO + 0x10000).start()
+        app.WAKE.clear()
+        app.check_printer(self.ca)
+        self.assertTrue(app.WAKE.is_set())
+        self.assertEqual(before, bytes(a.mem))
+
+    def test_unreachable_printer_is_reported(self):
+        app.save_cfg({"printer_ip": "127.0.0.4"})
+        mock.patch.object(app, "TELNET_PORT", 1).start()
+        app.check_printer(self.ca)
+        self.assertEqual(app.PRINTER["state"], "failed")
+        self.assertIn("No answer", app.PRINTER["message"])
+
+
+class WebSecurity(Base):
+    def test_open_without_password(self):
+        self.assertEqual(self.req("GET", "/").status, 200)
+        self.assertEqual(self.req("GET", "/status.json").status, 200)
+
+    def test_password_protects_everything_but_health_and_login(self):
+        mock.patch.object(app, "UI_PASSWORD", "pässword").start()
+        self.assertEqual(self.req("GET", "/").getheader("Location"), "/login")
+        for path in ("/status.json", "/ca.pem", "/nope"):
+            self.assertEqual(self.req("GET", path).status, 401, path)
+        for path in ("/config", "/check", "/logout"):
+            self.assertEqual(self.req("POST", path, {}).status, 401, path)
+        for path in ("/healthz", "/login", "/style.css"):
+            self.assertEqual(self.req("GET", path).status, 200, path)
+        self.assertEqual(self.req("GET", "/status.json", Cookie=app.COOKIE + "=").status, 401)
+        self.assertEqual(self.req("POST", "/login", {"password": ""}).status, 401)
+
+        r = self.req("POST", "/login", {"password": "pässword"})
+        cookie = r.getheader("Set-Cookie")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        cookie = cookie.split(";")[0]
+        body = self.req("GET", "/status.json", Cookie=cookie)
+        self.assertEqual(body.status, 200)
+        self.assertNotIn("pässword", json.loads(body.body).__repr__())
+        self.assertEqual(self.req("POST", "/logout", {}, Cookie=cookie).status, 200)
+        self.assertEqual(self.req("GET", "/status.json", Cookie=cookie).status, 401)
+
+    def test_password_guessing_is_slowed(self):
+        mock.patch.object(app, "UI_PASSWORD", "right").start()
+        codes = [self.req("POST", "/login", {"password": "x"}).status for _ in range(6)]
+        self.assertEqual(codes, [401] * 5 + [429])
+        self.assertEqual(self.req("POST", "/login", {"password": "right"}).status, 429)
+
+    def test_cross_site_requests_are_refused(self):
+        body = {"printer_ip": "10.0.0.1", "watch_seconds": 60}
+        own = "http://127.0.0.1:%d" % self.port
+        for headers in ({"Origin": "http://evil.example"}, {"Origin": "null"}, {"Sec_Fetch_Site": "cross-site"},
+                        {"Sec_Fetch_Site": "same-site", "Origin": own}):
+            self.assertEqual(self.req("POST", "/config", body, **headers).status, 403, headers)
+        # what a cross-site HTML form can send
+        self.assertEqual(self.req("POST", "/config", "printer_ip=1", **{"Content-Type": "text/plain"}).status, 415)
+        self.assertEqual(app.cfg()["printer_ip"], "")
+        self.assertEqual(self.req("POST", "/config", body, Origin=own).status, 200)
+
+    def test_dns_rebinding(self):
+        self.assertEqual(self.req("GET", "/status.json", Host="evil.example:8088").status, 421)
+        self.assertEqual(self.req("POST", "/check", {}, Host="evil.example").status, 421)
+        for host in ("192.168.0.5:8088", "[::1]:8088", "nas", "nas.local:8088", "localhost"):
+            self.assertEqual(self.req("GET", "/status.json", Host=host).status, 200, host)
+        mock.patch.object(app, "UI_HOSTS", ["bridge.example"]).start()
+        self.assertEqual(self.req("GET", "/status.json", Host="bridge.example").status, 200)
+
+    def test_bad_input(self):
+        good = {"printer_ip": "192.168.0.8", "watch_seconds": 120}
+        for bad in ({"printer_ip": "<script>"}, {"printer_ip": "1.2.3"}, {"printer_ip": "a b"},
+                    {"printer_ip": "a\r\nb"}, {"watch_seconds": "x"}, {"watch_seconds": 1}, {"watch_seconds": 1e9},
+                    {"watch_seconds": -60}):
+            self.assertEqual(self.req("POST", "/config", {**good, **bad}).status, 400, bad)
+        self.assertEqual(self.req("POST", "/config", "{").status, 400)
+        self.assertEqual(self.req("POST", "/config", "[" * 4000).status, 400)
+        self.assertEqual(self.req("POST", "/config", "x" * 5000).status, 413)
+        self.assertEqual(self.req("POST", "/config", "{}", Content_Length="-1").status, 413)
+        self.assertEqual(app.cfg()["printer_ip"], "")
+
+    def test_no_path_traversal(self):
+        for path in ("/../app.py", "/web/../app.py", "/%2e%2e/app.py", "/ca.key", "/leaf.key", "/config.json"):
+            self.assertEqual(self.req("GET", path).status, 404, path)
+
+    def test_headers(self):
+        r = self.req("GET", "/")
+        self.assertIn("script-src 'self'", r.getheader("Content-Security-Policy"))
+        self.assertEqual(r.getheader("X-Frame-Options"), "DENY")
+        self.assertNotIn("Python", r.getheader("Server"))
+
+    def test_private_files(self):
+        for name in ("ca.key", "leaf.key", "config.json"):
+            mode = stat.S_IMODE(os.stat(os.path.join(TMP.name, name)).st_mode)
+            self.assertEqual(mode, 0o600, name)
+        os.chmod(self.key, 0o644)
+        app.ensure_certs(app.cfg())
+        self.assertEqual(stat.S_IMODE(os.stat(self.key).st_mode), 0o600)
+
+    def test_only_ui_settings_are_stored(self):
+        self.req("POST", "/config", {"printer_ip": "192.168.0.8", "watch_seconds": 60})
+        with open(app.CFG_PATH) as f:
+            self.assertEqual(set(json.load(f)), {"printer_ip", "watch_seconds"})
+
+
+class Proxy(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            cls.proxy_port = s.getsockname()[1]
+        threading.Thread(target=app.proxy_loop, args=({"proxy_port": cls.proxy_port}, cls.leaf, cls.key),
+                         daemon=True).start()
+        wait_for(lambda: any("proxy listening" in e["text"] for e in app.EVENTS))
+
+    def ask(self, data):
+        s = socket.create_connection(("127.0.0.1", self.proxy_port), 5)
+        s.sendall(data)
+        return s, s.recv(200)
+
+    def test_other_hosts_are_blocked(self):
+        for target in ("evil.example:443", "127.0.0.1:443", "169.254.169.254:443", "notbrother.com:443",
+                       "brother.com.evil.example:443", "moi.bwc.brother.com:22", "[::1]:443", "x:y"):
+            s, reply = self.ask(b"CONNECT %s HTTP/1.1\r\n\r\n" % target.encode())
+            s.close()
+            self.assertIn(b"403", reply, target)
+        for url in ("http://169.254.169.254/latest", "/local", "http://brother.com:8088/", "http://brother.com@evil.example/"):
+            s, reply = self.ask(b"GET %s HTTP/1.1\r\n\r\n" % url.encode())
+            s.close()
+            self.assertIn(b"403", reply, url)
+
+    def test_log_is_one_plain_line(self):
+        s, _ = self.ask(b"GET http://x/<img/onerror=alert(1)>\x1b[2J\x07" + b"A" * 3000 + b" HTTP/1.1\r\n\r\n")
+        s.close()
+        text = app.EVENTS[-1]["text"]
+        self.assertLess(len(text), 310)
+        self.assertTrue(text.isprintable())
+
+    def test_tls10_relay_and_no_anonymous_ciphers(self):
+        """Printer side TLS 1.0, upstream modern TLS, bytes both ways."""
+        up_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        up_ctx.load_cert_chain(self.leaf, self.key)
+        upstream = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            c, _ = upstream.accept()
+            with up_ctx.wrap_socket(c, server_side=True) as t:
+                t.sendall(b"echo:" + t.recv(100))
+        threading.Thread(target=serve, daemon=True).start()
+        connect = socket.create_connection
+        addr = upstream.getsockname()
+
+        def route(a, *args, **kw):
+            return connect(addr if a[0].endswith("brother.com") else a, *args, **kw)
+        mock.patch.object(app.socket, "create_connection", route).start()
+        trust = ssl.create_default_context(cafile=self.ca)
+        trust.verify_flags &= ~ssl.VERIFY_X509_STRICT     # the stand-in upstream uses our own CA
+        mock.patch.object(app.ssl, "create_default_context", lambda: trust).start()
+
+        def client(ciphers):
+            s, reply = self.ask(b"CONNECT moi.bwc.brother.com:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"200", reply)
+            c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            c.load_verify_locations(self.ca)
+            c.set_ciphers(ciphers)
+            c.minimum_version = c.maximum_version = ssl.TLSVersion.TLSv1
+            return c.wrap_socket(s, server_hostname="moi.bwc.brother.com")
+        with client("ALL:@SECLEVEL=0") as t:
+            t.sendall(b"hello")
+            self.assertEqual(t.recv(100), b"echo:hello")
+            self.assertEqual(t.recv(100), b"")          # closed promptly, not leaked
+        self.assertTrue(app.LINK["ok"])
+        self.assertEqual((app.LINK["printer_tls"], app.LINK["upstream_tls"]), ("TLSv1", "TLSv1.3"))
+        with self.assertRaises(ssl.SSLError):
+            client("aNULL:@SECLEVEL=0")
+
+    def test_connection_slots_are_returned(self):
+        free = lambda: app.CONN_SLOTS._value  # noqa: E731
+        self.assertTrue(wait_for(lambda: free() == app.MAX_CONNS))
+        socks = [socket.create_connection(("127.0.0.1", self.proxy_port)) for _ in range(app.MAX_CONNS)]
+        self.assertTrue(wait_for(lambda: free() == 0))
+        extra = socket.create_connection(("127.0.0.1", self.proxy_port), 5)
+        self.assertEqual(extra.recv(1), b"")
+        for s in socks + [extra]:
+            s.close()
+        self.assertTrue(wait_for(lambda: free() == app.MAX_CONNS))
+
+
+if __name__ == "__main__":
+    unittest.main()

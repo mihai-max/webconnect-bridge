@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in to WebConnect Bridge</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/login.js" defer></script>
+</head>
+<body class="login">
+<header class="shell"><div class="wrap"><div class="bar"><span class="name">WebConnect Bridge</span></div></div></header>
+<main class="wrap">
+  <h1>Sign in</h1>
+  <form id="login" method="post">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required autofocus aria-describedby="hint msg">
+    <p class="hint" id="hint">Set by whoever runs the bridge, in the UI_PASSWORD variable.</p>
+    <div class="actions"><button class="primary" type="submit">Sign in</button></div>
+    <p class="msg" id="msg" role="alert"></p>
+  </form>
+</main>
+<footer class="wrap"><p>Made by Mihai Laudat</p></footer>
+</body>
+</html>

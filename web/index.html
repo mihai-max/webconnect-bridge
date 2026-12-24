@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebConnect Bridge</title>
+<link rel="icon" href="data:,">
+<link rel="preload" href="/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="shell">
+  <div class="wrap">
+    <div class="bar">
+      <span class="name">WebConnect Bridge</span>
+      <button id="signout" class="quiet" type="button" hidden>Sign out</button>
+    </div>
+    <div class="status" role="status">
+      <h1 id="headline">Loading status</h1>
+      <p id="detail"></p>
+    </div>
+    <ol class="route" aria-label="Connection route">
+      <li class="stop">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8V3h10v5M7 17H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-3M7 14h10v7H7z"/></svg>
+        <b>Printer</b><span id="stop-printer">No address</span>
+      </li>
+      <li class="hop" id="hop-printer" data-state="idle"><span></span></li>
+      <li class="stop">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V8M21 18V8M3 14h18M3 8c3 4 6 5 9 5s6-1 9-5M8 14v-1.8M16 14v-1.8M12 14v-1"/></svg>
+        <b>Bridge</b><span id="stop-bridge"></span>
+      </li>
+      <li class="hop" id="hop-brother" data-state="idle"><span></span></li>
+      <li class="stop">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4 4 0 0 1-.6-7.95A6 6 0 0 1 18 9.5a4.3 4.3 0 0 1-.5 8.5z"/></svg>
+        <b>Brother</b><span id="stop-brother">Web Connect</span>
+      </li>
+    </ol>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="columns">
+    <section aria-labelledby="h-settings">
+      <h2 id="h-settings">Printer settings</h2>
+      <form id="settings" novalidate>
+        <label for="printer_ip">Printer IP address</label>
+        <input id="printer_ip" name="printer_ip" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="192.168.0.8" aria-describedby="ip-hint form-msg">
+        <p class="hint" id="ip-hint">Shown on the printer under Network, WLAN or Wired LAN, TCP/IP.</p>
+        <label for="watch_seconds">Seconds between checks</label>
+        <input id="watch_seconds" name="watch_seconds" class="short" inputmode="numeric" autocomplete="off" aria-describedby="watch-hint form-msg">
+        <p class="hint" id="watch-hint">The printer forgets the certificate when it restarts. Each check puts it back.</p>
+        <div class="actions">
+          <button class="primary" type="submit">Save settings</button>
+          <button id="check" type="button">Check printer now</button>
+        </div>
+        <p class="msg" id="form-msg" role="status"></p>
+      </form>
+    </section>
+
+    <section aria-labelledby="h-setup">
+      <h2 id="h-setup">On the printer</h2>
+      <ol class="steps">
+        <li>Open Network, then Protocol, then Proxy, and turn the proxy on.</li>
+        <li>Enter this address and port:
+          <code id="proxy"></code>
+          <span class="hint" id="proxy-hint" hidden>You opened this page on the machine that runs the bridge. Use its network address here, because the printer cannot reach “localhost”.</span>
+        </li>
+        <li>Press Web Connect.</li>
+      </ol>
+    </section>
+  </div>
+
+  <section aria-labelledby="h-activity">
+    <div class="heading">
+      <h2 id="h-activity">Activity</h2>
+      <p id="traffic"></p>
+    </div>
+    <div class="log" id="log" tabindex="0" role="region" aria-labelledby="h-activity">
+      <table>
+        <thead><tr><th scope="col">Time</th><th scope="col">Event</th></tr></thead>
+        <tbody id="events"><tr><td></td><td>Loading events</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Made by Mihai Laudat</p>
+  <p><a href="/ca.pem">Download the bridge certificate</a> for troubleshooting. Don’t install it on computers or phones.</p>
+</footer>
+<noscript><p class="wrap">This page needs JavaScript to show the bridge status.</p></noscript>
+</body>
+</html>

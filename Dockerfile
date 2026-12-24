@@ -5,15 +5,16 @@ ENV PYTHONUNBUFFERED=1 \
     PROXY_PORT=8080 \
     UI_PORT=8088
 
-RUN pip install --no-cache-dir "cryptography>=42,<45"
+RUN pip install --no-cache-dir "cryptography>=50,<51"
 
 WORKDIR /app
-COPY app.py /app/app.py
+COPY app.py /app/
+COPY web /app/web
 
 VOLUME ["/data"]
 EXPOSE 8080 8088
 
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
-  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8088/status.json',timeout=2).status==200 else 1)"
+  CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.environ['UI_PORT'],timeout=2)"
 
 ENTRYPOINT ["python", "/app/app.py"]
