@@ -447,9 +447,16 @@ class Proxy(Base):
         upstream = socket.create_server(("127.0.0.1", 0))
 
         def serve():
-            c, _ = upstream.accept()
-            with up_ctx.wrap_socket(c, server_side=True) as t:
-                t.sendall(b"echo:" + t.recv(100))
+            while True:
+                c, _ = upstream.accept()
+                threading.Thread(target=answer, args=(c,), daemon=True).start()
+
+        def answer(c):
+            try:
+                with up_ctx.wrap_socket(c, server_side=True) as t:
+                    t.sendall(b"echo:" + t.recv(100))
+            except OSError:
+                pass
         threading.Thread(target=serve, daemon=True).start()
         connect = socket.create_connection
         addr = upstream.getsockname()
@@ -458,17 +465,19 @@ class Proxy(Base):
             return connect(addr if a[0].endswith("brother.com") else a, *args, **kw)
         mock.patch.object(app.socket, "create_connection", route).start()
         trust = ssl.create_default_context(cafile=self.ca)
+        trust.check_hostname = False                # the stand-in answers for every name
         trust.verify_flags &= ~ssl.VERIFY_X509_STRICT     # the stand-in upstream uses our own CA
         mock.patch.object(app.ssl, "create_default_context", lambda: trust).start()
 
-        def client(ciphers):
-            s, reply = self.ask(b"CONNECT moi.bwc.brother.com:443 HTTP/1.1\r\n\r\n")
+        def client(ciphers, host="moi.bwc.brother.com", trust_ca=True):
+            s, reply = self.ask(b"CONNECT %s:443 HTTP/1.1\r\n\r\n" % host.encode())
             self.assertIn(b"200", reply)
             c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            c.load_verify_locations(self.ca)
+            if trust_ca:
+                c.load_verify_locations(self.ca)
             c.set_ciphers(ciphers)
             c.minimum_version = c.maximum_version = ssl.TLSVersion.TLSv1
-            return c.wrap_socket(s, server_hostname="moi.bwc.brother.com")
+            return c.wrap_socket(s, server_hostname=host)
         with client("ALL:@SECLEVEL=0") as t:
             t.sendall(b"hello")
             self.assertEqual(t.recv(100), b"echo:hello")
@@ -477,6 +486,18 @@ class Proxy(Base):
         self.assertEqual((app.LINK["printer_tls"], app.LINK["upstream_tls"]), ("TLSv1", "TLSv1.3"))
         with self.assertRaises(ssl.SSLError):
             client("aNULL:@SECLEVEL=0")
+        # other hosts get a certificate in their own name; the client checks it
+        before = sorted(os.listdir(TMP.name))
+        for host in ("upload.brother.com", "x" * 60 + ".brother.com", "UPLOAD.brother.com"):
+            client("ALL:@SECLEVEL=0", host).close()
+        self.assertEqual(before, sorted(os.listdir(TMP.name)))
+        # a refused certificate is logged with its host and triggers a new check
+        app.PRINTER.update(state="patched", checked_at=time.time() - 60)
+        app.WAKE.clear()
+        with self.assertRaises(ssl.SSLError):
+            client("ALL:@SECLEVEL=0", "scan.brother.com", trust_ca=False)
+        self.assertTrue(app.WAKE.wait(5))
+        self.assertIn("refused the secure connection for scan.brother.com", app.EVENTS[-1]["text"])
 
     def test_connection_slots_are_returned(self):
         free = lambda: app.CONN_SLOTS._value  # noqa: E731

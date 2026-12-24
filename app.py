@@ -25,6 +25,7 @@ import re
 import secrets
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import warnings
@@ -313,8 +314,16 @@ def handle(conn, ctx):
             note("HTTP %s" % target)
             relay(conn, up)
             return
+        host_ctx = context_for(host, ctx)
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        client = ctx.wrap_socket(conn, server_side=True)
+        try:
+            client = host_ctx.wrap_socket(conn, server_side=True)
+        except OSError as e:
+            STATS["errors"] += 1
+            note("the printer refused the secure connection for %s: %s"
+                 % (host, getattr(e, "reason", None) or e), "error")
+            recheck_soon()
+            return
         socks.append(client)
         STATS["tls"] += 1
         seen = {"at": time.time(), "host": host, "printer_tls": client.version() or "",
@@ -326,7 +335,9 @@ def handle(conn, ctx):
             socks.append(up)
         except OSError as e:
             LINK.update(seen, ok=False, error=clean(e, 160))
-            raise
+            STATS["errors"] += 1
+            note("could not connect to %s: %s" % (host, e), "error")
+            return
         LINK.update(seen, ok=True, upstream_tls=up.version() or "")
         note("%s from the printer, %s to %s" % (LINK["printer_tls"], LINK["upstream_tls"], host))
         relay(client, up)
@@ -343,6 +354,68 @@ def handle(conn, ctx):
             s.close()
 
 
+def tls_context(cert_path, key_path):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    # old printer: TLS 1.0 + SHA1 ciphers, but never anonymous or unencrypted ones
+    ctx.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0")
+    ctx.minimum_version = ssl.TLSVersion.TLSv1
+    ctx.load_cert_chain(cert_path, key_path)
+    return ctx
+
+
+HOST_CONTEXTS = {}
+HOST_LOCK = threading.Lock()
+
+
+def context_for(host, default):
+    """TLS settings with a certificate that names this host.
+
+    The printer checks the name, and it sends scans to servers outside Brother's domains."""
+    host = host.lower().rstrip(".")
+    if host in DEFAULTS["sans"]:
+        return default
+    with HOST_LOCK:
+        if host not in HOST_CONTEXTS:
+            if len(HOST_CONTEXTS) >= 200:
+                HOST_CONTEXTS.clear()
+            HOST_CONTEXTS[host] = make_host_context(host)
+        return HOST_CONTEXTS[host]
+
+
+def make_host_context(host):
+    key_path = os.path.join(DATA, "leaf.key")
+    with open(os.path.join(DATA, "ca.pem"), "rb") as f:
+        ca = x509.load_pem_x509_certificate(f.read())
+    with open(os.path.join(DATA, "ca.key"), "rb") as f:
+        ca_key = serialization.load_pem_private_key(f.read(), None)
+    with open(key_path, "rb") as f:
+        public = serialization.load_pem_private_key(f.read(), None).public_key()
+    try:
+        name = x509.IPAddress(ipaddress.ip_address(host))
+    except ValueError:
+        name = x509.DNSName(host)
+    cert = (x509.CertificateBuilder()
+            # a common name holds 64 characters at most; the full name is in the SAN
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host[:64])]))
+            .issuer_name(ca.subject).public_key(public).serial_number(x509.random_serial_number())
+            .not_valid_before(ca.not_valid_before_utc).not_valid_after(ca.not_valid_after_utc)
+            .add_extension(x509.SubjectAlternativeName([name]), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    pem = serialization.Encoding.PEM
+    # ssl only loads files, and /data is the one place that is always writable
+    with tempfile.NamedTemporaryFile(dir=DATA, suffix=".pem") as f:
+        f.write(cert.public_bytes(pem) + ca.public_bytes(pem))
+        f.flush()
+        return tls_context(f.name, key_path)
+
+
+def recheck_soon():
+    """The printer refused a certificate: it may have reloaded its own store."""
+    if PRINTER["state"] == "patched" and time.time() - (PRINTER["checked_at"] or 0) > 30:
+        WAKE.set()
+
+
 def serve_client(conn, ctx):
     try:
         handle(conn, ctx)
@@ -351,11 +424,7 @@ def serve_client(conn, ctx):
 
 
 def proxy_loop(c, leaf_p, leaf_key):
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    # old printer: TLS 1.0 + SHA1 ciphers, but never anonymous or unencrypted ones
-    ctx.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0")
-    ctx.minimum_version = ssl.TLSVersion.TLSv1
-    ctx.load_cert_chain(leaf_p, leaf_key)
+    ctx = tls_context(leaf_p, leaf_key)
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("0.0.0.0", c["proxy_port"]))
