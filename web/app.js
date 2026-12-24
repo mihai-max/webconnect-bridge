@@ -72,7 +72,7 @@ function render(s) {
   else hop($("hop-brother"), "bad", `Failed ${ago(s.now - link.at)}`);
 
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-  const address = `${local ? "bridge-address" : location.hostname}:${s.settings.proxy_port}`;
+  const address = `${local ? "(this computer’s IP address)" : location.hostname}:${s.settings.proxy_port}`;
   text($("proxy"), address);
   text($("stop-bridge"), `Port ${s.settings.proxy_port}`);
   $("proxy-hint").hidden = !local;
@@ -136,11 +136,13 @@ async function post(path, body = {}) {
 const problem = (e) => (e instanceof TypeError ? "The bridge did not answer. Check that it is running." : e.message);
 
 async function refresh() {
-  let r;
+  let s;
   try {
-    r = await fetch("/status.json");
+    // Without a time limit, one request that never finishes would freeze the page.
+    const r = await fetch("/status.json", { signal: AbortSignal.timeout(5000) });
     if (r.status === 401) return location.replace("/login");
     if (!r.ok) throw new Error(`status ${r.status}`);
+    s = await r.json();
   } catch {
     text($("headline"), "The bridge is not answering");
     text($("detail"), "Check that the container is running. This page keeps trying.");
@@ -148,7 +150,7 @@ async function refresh() {
     hop($("hop-brother"), "idle", "Unknown");
     return;
   }
-  render(await r.json());
+  render(s);
 }
 
 form.addEventListener("input", (e) => {
@@ -197,7 +199,10 @@ $("signout").addEventListener("click", async () => {
 });
 
 (async function poll() {
-  if (!document.hidden) await refresh();
-  setTimeout(poll, $("progress").hidden ? 3000 : 1000);
+  try {
+    if (!document.hidden) await refresh();
+  } finally {
+    setTimeout(poll, $("progress").hidden ? 3000 : 1000);
+  }
 })();
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
