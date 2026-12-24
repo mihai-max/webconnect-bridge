@@ -71,8 +71,8 @@ def _csv(name, default):
 UI_PASSWORD = os.environ.get("UI_PASSWORD", "")
 # Extra names the UI may be opened under when no password is set (see host_ok).
 UI_HOSTS = _csv("UI_HOSTS", "")
-# Domains the proxy will connect to, subdomains included.  "*" allows any host.
-PROXY_ALLOW = _csv("PROXY_ALLOW", "brother.com,brother.co.jp")
+# Domains the proxy will connect to, subdomains included.  "*" is any internet host.
+PROXY_ALLOW = _csv("PROXY_ALLOW", "brother.com,brother.co.jp,*")
 
 
 def _saved():
@@ -210,9 +210,41 @@ def read_head(s, limit=8192, seconds=30):
     return d
 
 
-def host_allowed(host):
+class Blocked(Exception):
+    pass
+
+
+def resolve(host, port, default_port):
+    """Addresses to try for a requested host; raises Blocked if it is not allowed.
+
+    Hosts named in PROXY_ALLOW are trusted.  "*" adds every host on the internet, but not
+    this machine or the local network, which the proxy would otherwise open to anyone.
+    """
     host = (host or "").lower().rstrip(".")
-    return bool(host) and any(a == "*" or host == a or host.endswith("." + a) for a in PROXY_ALLOW)
+    if not host or port != default_port:
+        raise Blocked("only web addresses on the standard port are supported")
+    if any(host == a or host.endswith("." + a) for a in PROXY_ALLOW if a != "*"):
+        return [host]
+    if "*" not in PROXY_ALLOW:
+        raise Blocked("not in PROXY_ALLOW")
+    public = []
+    for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if ip.is_global and not ip.is_multicast:
+            public.append(str(ip))
+    if not public:
+        raise Blocked("an address on the local network")
+    return public
+
+
+def connect(addresses, port):
+    for i, a in enumerate(addresses):
+        try:
+            return socket.create_connection((a, port), 10)
+        except OSError:
+            if i == len(addresses) - 1:
+                raise
 
 
 def pump(src, dst, key, shared):
@@ -267,13 +299,15 @@ def handle(conn, ctx):
             host, port = url.hostname, url.port or (443 if tunnel else 80)
         except ValueError:
             host, port = None, 0
-        if not host_allowed(host) or port != (443 if tunnel else 80):
+        try:
+            addresses = resolve(host, port, 443 if tunnel else 80)
+        except Blocked as e:
             STATS["blocked"] += 1
-            note("blocked %s %s (not in PROXY_ALLOW)" % (method, target), "error")
+            note("blocked %s %s (%s)" % (method, target, e), "error")
             conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         if not tunnel:
-            up = socket.create_connection((host, 80), 10)
+            up = connect(addresses, 80)
             socks.append(up)
             up.sendall(head)
             note("HTTP %s" % target)
@@ -286,7 +320,7 @@ def handle(conn, ctx):
         seen = {"at": time.time(), "host": host, "printer_tls": client.version() or "",
                 "upstream_tls": "", "error": ""}
         try:
-            raw = socket.create_connection((host, 443), 10)
+            raw = connect(addresses, 443)
             socks.append(raw)
             up = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
             socks.append(up)

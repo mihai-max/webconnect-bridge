@@ -384,7 +384,40 @@ class Proxy(Base):
         s.sendall(data)
         return s, s.recv(200)
 
-    def test_other_hosts_are_blocked(self):
+    def test_any_internet_host_but_no_local_address(self):
+        self.assertIn("*", app.PROXY_ALLOW)
+        web = socket.create_server(("127.0.0.1", 0))
+        addr = web.getsockname()
+
+        def serve():
+            c, _ = web.accept()
+            c.recv(500)
+            c.sendall(b"HTTP/1.1 200 OK\r\n\r\nicon")
+            c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        names = {"icons.example": ["10.0.0.5", "93.184.215.14"], "router.example": ["192.168.0.1"],
+                 "metadata.example": ["169.254.169.254"], "six.example": ["::1", "::ffff:127.0.0.1", "fd00::1"]}
+        real_info, real_connect = socket.getaddrinfo, socket.create_connection
+
+        def info(host, port, *a, **kw):
+            if host in names:
+                return [(0, 0, 0, "", (ip, port)) for ip in names[host]]
+            return real_info(host, port, *a, **kw)
+        mock.patch.object(app.socket, "getaddrinfo", info).start()
+        mock.patch.object(app.socket, "create_connection", lambda a, *k, **kw:
+                          real_connect(addr if a == ("93.184.215.14", 80) else a, *k, **kw)).start()
+        s, reply = self.ask(b"GET http://icons.example/icon/dropbox_100.jpg HTTP/1.1\r\n\r\n")
+        s.close()
+        self.assertIn(b"icon", reply)
+        for host in ("router.example", "metadata.example", "six.example", "127.0.0.1", "192.168.0.8", "[::1]",
+                     "localhost", "0.0.0.0", "2130706433"):
+            for req in (b"GET http://%s/ HTTP/1.1\r\n\r\n", b"CONNECT %s:443 HTTP/1.1\r\n\r\n"):
+                s, reply = self.ask(req % host.encode())
+                s.close()
+                self.assertIn(b"403", reply, (host, req))
+
+    def test_restricted_to_listed_hosts(self):
+        mock.patch.object(app, "PROXY_ALLOW", ["brother.com"]).start()
         for target in ("evil.example:443", "127.0.0.1:443", "169.254.169.254:443", "notbrother.com:443",
                        "brother.com.evil.example:443", "moi.bwc.brother.com:22", "[::1]:443", "x:y"):
             s, reply = self.ask(b"CONNECT %s HTTP/1.1\r\n\r\n" % target.encode())

@@ -44,7 +44,7 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | `UI_PASSWORD` | empty | password for the web UI; empty means no login |
 | `UI_PORT` | `8088` | web UI port |
 | `PROXY_PORT` | `8080` | port the printer uses as its proxy |
-| `PROXY_ALLOW` | `brother.com,brother.co.jp` | domains the proxy connects to, subdomains included; `*` allows any host |
+| `PROXY_ALLOW` | `brother.com,brother.co.jp,*` | domains the proxy connects to, subdomains included; `*` is any internet host |
 | `UI_HOSTS` | empty | extra host names the UI may be opened under when no password is set |
 | `TELNET_PASSWORD` | `access` | the printer's telnet password |
 
@@ -54,7 +54,7 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 - The UI speaks plain HTTP, so the password crosses your network unencrypted. Put an HTTPS reverse proxy in front if that matters, and don't expose either port to the internet.
 - After five wrong passwords, an address has to wait 30 seconds. Sessions last seven days and end when the container restarts.
 - Without a password, the UI only answers to IP addresses and local names such as `nas` or `nas.local`. Add other names to `UI_HOSTS`.
-- The proxy has no login, because the printer needs to reach it. It only connects to the domains in `PROXY_ALLOW`; anything it blocks appears under Activity.
+- The proxy has no login, because the printer needs to reach it. It connects to any internet host on ports 80 and 443, because the printer also loads icons from hosts outside Brother's domains. It refuses addresses on your own network unless you name them in `PROXY_ALLOW`. Anyone on your network can browse through it, so remove `*` from `PROXY_ALLOW` to restrict it. Anything it blocks appears under Activity.
 - Don't install the bridge's CA on computers or phones. Only the printer needs it.
 
 ## What it does
