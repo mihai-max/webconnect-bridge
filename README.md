@@ -123,5 +123,5 @@ interfaces it exposes.
 
 ## License
 
-MIT, © 2026 Mihai Laudat — see `LICENSE`. The UI font, Archivo, is under the SIL Open Font License
+MIT, © 2026 [Mihai Laudat](https://github.com/mihai-max) — see `LICENSE`. The UI font, Archivo, is under the SIL Open Font License
 (`web/archivo-LICENSE.txt`).
