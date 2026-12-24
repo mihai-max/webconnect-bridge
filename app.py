@@ -332,19 +332,46 @@ def proxy_loop(c, leaf_p, leaf_key):
 
 # -------------------------------------------------------------- printer -----
 TELNET_PORT = 23
+TELNET_LOG = []
+
+
+def tlog(mark, text):
+    """One line of the telnet log: > sent, < received, * remark."""
+    TELNET_LOG.append("%s %s %s" % (datetime.now(timezone.utc).strftime("%H:%M:%S"), mark, clean(text)))
+    del TELNET_LOG[:-3000]
 
 
 class Console:
     MAX_REPLY = 1 << 20
 
     def __init__(self, ip, password, code):
+        # the factory password is public; hiding it would only garble replies
+        self.secret = password if password != "access" else ""
+        tlog("*", "connecting to %s port %d" % (ip, TELNET_PORT))
         self.s = socket.create_connection((ip, TELNET_PORT), timeout=8)
         self.s.settimeout(0.6)
-        self._read(1.0)
-        self.s.sendall(b"\r\n"); self._read(0.8)
-        self.s.sendall(password.encode() + b"\r\n"); self._read(1.2)
+        self._log_reply(self._read(1.0))
+        self._say("", 0.8)
+        self._say(password, 1.2)
         for _ in range(2):                      # the code must go twice
-            self.s.sendall(("SET USER %s\r\n" % code).encode()); self._read(0.8)
+            self._say("SET USER %s" % code, 0.8)
+
+    def _say(self, line, wait):
+        self._log(">", line or "(Enter)")
+        self.s.sendall(line.encode() + b"\r\n")
+        self._log_reply(self._read(wait))
+
+    def _log(self, mark, text):
+        tlog(mark, text.replace(self.secret, "********") if self.secret else text)
+
+    def _log_reply(self, reply, limit=20):
+        lines = [x.strip() for x in re.split(r"[\r\n]+", reply) if x.strip()]
+        for x in lines[:limit]:
+            self._log("<", x)
+        if len(lines) > limit:
+            tlog("*", "%d more lines" % (len(lines) - limit))
+        if not lines:
+            tlog("*", "no reply")
 
     def _read(self, t=0.8):
         time.sleep(t)
@@ -361,17 +388,31 @@ class Console:
         return out.decode("latin-1", "replace")
 
     def dump(self, addr, size):
-        self.s.sendall(("Dump %X %X\r" % (addr, size)).encode())
+        command = "Dump %X %X" % (addr, size)
+        self._log(">", command)
+        self.s.sendall(command.encode() + b"\r")
         buf = self._read(0.9)
         out = bytearray()
+        first, other = "", []
         for line in buf.split("\n"):
-            m = HEX.match(line.strip().encode())
+            line = line.strip()
+            m = HEX.match(line.encode())
             if m:
+                first = first or line
                 out += bytes(int(x, 16) for x in m.group(2).split())
+            elif line and not line.endswith(command):
+                other.append(line)
+        # a scan is megabytes of text: log one sample line, the size and anything unexpected
+        if first:
+            self._log("<", first)
+        if other:
+            self._log_reply("\n".join(other), 5)
+        tlog("*", "%d of %d bytes received%s" % (len(out), size, "" if len(out) == size else ", INCOMPLETE"))
         return bytes(out)
 
     def put(self, addr, data):
         sent = 0
+        tlog(">", "Modify %X ... byte (%d commands, one per byte)" % (addr, len(data)))
         for i in range(len(data)):
             self.s.sendall(("Modify %X %02x byte\r" % (addr + i, data[i])).encode())
             sent += 1
@@ -524,10 +565,12 @@ def check_printer(ca_pem_path):
     except Superseded:
         WAKE.set()
         return
-    except OSError:
+    except OSError as e:
+        tlog("*", "connection failed: %s" % e)
         ok, msg = False, ("No answer on the telnet port (23). Check the address, "
                           "and that the printer is on and awake.")
     except Exception as e:
+        tlog("*", "check failed: %r" % (e,))
         ok, msg = False, "The check failed: %s" % clean(repr(e), 160)
     if cfg()["printer_ip"] != ip:               # changed during the last step
         WAKE.set()
@@ -734,6 +777,9 @@ class UI(BaseHTTPRequestHandler):
                 "printer": PRINTER, "link": LINK, "traffic": STATS, "events": list(EVENTS),
                 "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
                 "password": bool(UI_PASSWORD)})
+        if path == "/telnet.log":
+            return self._send(200, "Telnet log, times in UTC.  > sent   < received   * remark\n\n"
+                              + ("\n".join(TELNET_LOG) or "Nothing yet. Save a printer address first.") + "\n")
         if path == "/ca.pem":
             with open(os.path.join(DATA, "ca.pem"), "rb") as f:
                 return self._send(200, f.read(), "application/x-pem-file",

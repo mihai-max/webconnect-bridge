@@ -65,7 +65,7 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | proxy `:8080` | accepts TLS 1.0 + legacy ciphers, re-connects upstream with modern TLS; forwards plain HTTP (the `/certset/` fetch) too |
 | patcher | telnet `23`, `SET USER 640184.571119` **twice**, finds the decrypted cert set in SDRAM, swaps one root slot for our CA (**same length**), reads back and verifies |
 | watcher | re-applies every `watch_seconds` (default 120, set in the UI) — the printer reloads the store from flash at boot |
-| web UI `:8088` | connection status, printer settings, event log, manual check, optional password |
+| web UI `:8088` | connection status, printer settings, event log, telnet log (`/telnet.log`), manual check, optional password |
 
 ## How it works
 

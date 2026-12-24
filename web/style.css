@@ -163,6 +163,8 @@ td b { color: var(--fault); font-weight: 650; }
 footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 2rem; padding-block: 2.5rem; color: var(--soft); font-size: 0.875rem; }
 footer p:first-child { color: var(--ink); font-weight: 600; }
 
+.more { margin-top: 0.75rem; color: var(--soft); font-size: 0.875rem; }
+
 /* Sign in */
 .login main { padding-block: 3rem 2rem; }
 .login form { max-width: 24rem; }

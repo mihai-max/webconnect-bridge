@@ -243,6 +243,17 @@ class Printer(Base):
         self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
         self.assertIn(ca, bytes(p.mem))
 
+    def test_telnet_log(self):
+        app.TELNET_LOG.clear()
+        with mock.patch.dict(app.DEFAULTS, telnet_password="hunter2"):
+            self.check_once(max_dump=0x1000)
+        log = self.req("GET", "/telnet.log").body.decode()
+        self.assertNotIn("hunter2", log)
+        for part in ("> ********", "> SET USER", "> Dump 4A600000 2000", "INCOMPLETE",
+                     "4096 of 4096 bytes received", "> Modify"):
+            self.assertIn(part, log)
+        self.assertLess(len(log.splitlines()), 60)
+
     def test_unreadable_memory_is_reported(self):
         p, before, _ = self.check_once(max_dump=0x800)
         self.assertIn("could not be read", app.PRINTER["message"])
@@ -264,7 +275,7 @@ class WebSecurity(Base):
     def test_password_protects_everything_but_health_and_login(self):
         mock.patch.object(app, "UI_PASSWORD", "pässword").start()
         self.assertEqual(self.req("GET", "/").getheader("Location"), "/login")
-        for path in ("/status.json", "/ca.pem", "/nope"):
+        for path in ("/status.json", "/ca.pem", "/telnet.log", "/nope"):
             self.assertEqual(self.req("GET", path).status, 401, path)
         for path in ("/config", "/check", "/logout"):
             self.assertEqual(self.req("POST", path, {}).status, 401, path)
