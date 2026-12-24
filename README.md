@@ -81,6 +81,7 @@ the watcher fixes it within two minutes — or press **Check printer now**.
 
 - The debug unlock code must be sent **twice** (`SET USER 640184.571119`), otherwise the console stays in normal mode.
 - `Modify` needs **byte** writes when the address isn't 4-byte aligned; word writes land elsewhere.
+- The usual slot is `GlobalSign Root CA`. If the store does not have it, the bridge replaces another root, starting with the one that expired first. The activity log names it.
 - The cert-store address **moves between boots**, so it is found by scanning `0x4a600000–0x4a700000`, not hard-coded.
 
 ## Build locally
@@ -105,7 +106,7 @@ They run against a simulated printer.
 manual dispatch. Pull requests build without pushing. Images are tagged `latest`,
 branch, semver, and short SHA.
 
-First push creates a **private** package — make it public under
+Check the package's visibility after the first push under
 *repository → Packages → package settings → Change visibility*.
 
 ## Notes and limits

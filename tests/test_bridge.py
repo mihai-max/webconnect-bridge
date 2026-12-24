@@ -48,14 +48,14 @@ def fast_read(self, t=0.8):
     return out.decode("latin-1")
 
 
-def old_root():
+def old_root(cn="GlobalSign Root CA", days=9, pad=40):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "GlobalSign nv-sa " + "x" * 40),
-                      x509.NameAttribute(NameOID.COMMON_NAME, "GlobalSign Root CA")])
+    name = x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Test nv-sa " + "x" * pad),
+                      x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now = app.datetime.now(app.timezone.utc)
     cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-            .public_key(key.public_key()).serial_number(1).not_valid_before(now)
-            .not_valid_after(now + app.timedelta(days=9))
+            .public_key(key.public_key()).serial_number(1).not_valid_before(now - app.timedelta(days=99))
+            .not_valid_after(now + app.timedelta(days=days))
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
             .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
             .sign(key, hashes.SHA256()))
@@ -65,11 +65,12 @@ def old_root():
 class FakePrinter:
     """Speaks just enough of the debug console: Dump and Modify on a block of memory."""
 
-    def __init__(self, ip, port):
+    def __init__(self, ip, port, store=None, max_dump=0x8000):
         self.connections = 0
+        self.max_dump = max_dump
         self.mem = bytearray(0x2000)
-        cert = old_root()
-        self.mem[0x103:0x103 + len(cert)] = cert
+        store = store or old_root()
+        self.mem[0x103:0x103 + len(store)] = store
         self.srv = socket.create_server((ip, port))
         threading.Thread(target=self.serve, daemon=True).start()
 
@@ -87,7 +88,7 @@ class FakePrinter:
             for line in iter(lambda: self.line(f), None):
                 m = re.match(rb"Dump (\w+) (\w+)", line)
                 if m:
-                    a, n = int(m[1], 16) - LO, int(m[2], 16)
+                    a, n = int(m[1], 16) - LO, min(int(m[2], 16), self.max_dump)
                     conn.sendall(b"".join(
                         b"%08X: %s  ....\r\n" % (LO + i, b"".join(b"%02x " % x for x in self.mem[i:min(i + 16, a + n)]))
                         for i in range(a, a + n, 16)))
@@ -204,6 +205,48 @@ class Printer(Base):
         app.check_printer(self.ca)
         self.assertTrue(app.WAKE.is_set())
         self.assertEqual(before, bytes(a.mem))
+
+    def check_once(self, **kw):
+        p = FakePrinter("127.0.0.2", 0, **kw)
+        mock.patch.object(app, "TELNET_PORT", p.srv.getsockname()[1]).start()
+        app.save_cfg({"printer_ip": "127.0.0.2"})
+        before = bytes(p.mem)
+        app.check_printer(self.ca)
+        with open(self.ca, "rb") as f:
+            return p, before, f.read().strip()
+
+    def test_other_root_is_used_when_the_usual_one_is_missing(self):
+        certs = [old_root("Root A"), old_root("Root B", days=-5), old_root("Root C")]
+        p, before, ca = self.check_once(store=b"\n".join(certs) + b"\n")
+        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
+        i = before.index(certs[1])                       # the expired one, and nothing else
+        self.assertEqual(p.mem[i:i + len(certs[1])], ca.ljust(len(certs[1]), b"\n"))
+        self.assertEqual(p.mem[:i], before[:i])
+        self.assertEqual(p.mem[i + len(certs[1]):], before[i + len(certs[1]):])
+
+    def test_a_lone_unknown_certificate_is_left_alone(self):
+        p, before, _ = self.check_once(store=old_root("Something else"))
+        self.assertEqual(app.PRINTER["state"], "failed")
+        self.assertEqual(bytes(p.mem), before)
+
+    def test_certificate_from_another_installation_is_replaced(self):
+        # as left behind by an earlier patch: shorter than its slot, padded with newlines
+        other = old_root("WebConnect Bridge Root CA", pad=1) + b"\n" * 90
+        p, before, ca = self.check_once(store=other + b"\n" + old_root("Next"))
+        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
+        self.assertIn(ca, bytes(p.mem))
+        end = 0x103 + len(other)
+        self.assertEqual(p.mem[end:], before[end:])
+
+    def test_short_replies_are_read_again_in_pieces(self):
+        p, _, ca = self.check_once(max_dump=0x1000)
+        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
+        self.assertIn(ca, bytes(p.mem))
+
+    def test_unreadable_memory_is_reported(self):
+        p, before, _ = self.check_once(max_dump=0x800)
+        self.assertIn("could not be read", app.PRINTER["message"])
+        self.assertEqual(bytes(p.mem), before)
 
     def test_unreachable_printer_is_reported(self):
         app.save_cfg({"printer_ip": "127.0.0.4"})
@@ -323,10 +366,15 @@ class Proxy(Base):
             s, reply = self.ask(b"CONNECT %s HTTP/1.1\r\n\r\n" % target.encode())
             s.close()
             self.assertIn(b"403", reply, target)
-        for url in ("http://169.254.169.254/latest", "/local", "http://brother.com:8088/", "http://brother.com@evil.example/"):
+        for url in ("http://169.254.169.254/latest", "http://brother.com:8088/", "http://brother.com@evil.example/"):
             s, reply = self.ask(b"GET %s HTTP/1.1\r\n\r\n" % url.encode())
             s.close()
             self.assertIn(b"403", reply, url)
+
+    def test_browser_on_proxy_port_is_pointed_to_the_ui(self):
+        s, reply = self.ask(b"GET / HTTP/1.1\r\n\r\n")
+        s.close()
+        self.assertIn(b"web UI is on port 8088", reply)
 
     def test_log_is_one_plain_line(self):
         s, _ = self.ask(b"GET http://x/<img/onerror=alert(1)>\x1b[2J\x07" + b"A" * 3000 + b" HTTP/1.1\r\n\r\n")

@@ -27,6 +27,7 @@ import socket
 import ssl
 import threading
 import time
+import warnings
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -35,6 +36,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+
+# Old TLS and the odd serial numbers of 1990s root certificates are the point here.
+warnings.filterwarnings("ignore", message="ssl.TLSVersion.TLSv1 is deprecated")
+warnings.filterwarnings("ignore", message="Parsed a serial number")
 
 DATA = os.environ.get("DATA_DIR", "/data")
 os.makedirs(DATA, exist_ok=True)
@@ -244,6 +249,12 @@ def handle(conn, ctx):
         if len(parts) < 2:
             return
         method, target = parts[0].upper(), parts[1]
+        if target.startswith("/"):
+            note("a browser opened the proxy port; the web UI is on port %d" % DEFAULTS["ui_port"])
+            text = b"This port is for the printer. The web UI is on port %d.\n" % DEFAULTS["ui_port"]
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n"
+                         b"Connection: close\r\n\r\n%s" % (len(text), text))
+            return
         tunnel = method == "CONNECT"
         try:
             url = urlsplit("//" + target if tunnel else target)
@@ -374,48 +385,118 @@ class Console:
             pass
 
 
-def find_slot(blob, slot_name):
-    for m in re.finditer(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", blob, re.S):
+MIN_STORE = 3       # fewer certificates than this is not taken for the printer's store
+
+
+def find_slot(blob, slot_name, ca):
+    """Choose the certificate to replace.
+
+    Returns (state, offset, length, name, names of all certificates found), where state
+    is "patched", "slot", "small" (nothing long enough) or "none"."""
+    found = []
+    for m in re.finditer(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----(\n*)", blob, re.S):
+        # newlines beyond the usual one are padding from an earlier, shorter patch
+        room = len(m.group(0)) - min(1, len(m.group(1)))
         try:
             x = x509.load_pem_x509_certificate(m.group(0))
+            subject, root = x.subject.rfc4514_string(), x.subject == x.issuer
+            expires = x.not_valid_after_utc
         except Exception:
+            found.append(("unreadable", None, m.start(), room, None))
             continue
-        subj = x.subject.rfc4514_string()
-        if "WebConnect Bridge" in subj:
-            return "patched", None, None
-        if slot_name in subj:
-            return "slot", m.start(), len(m.group(0))
-    return "none", None, None
+        found.append((subject, root, m.start(), room, expires))
+    names = [f[0] for f in found]
+    if ca in blob:
+        return "patched", None, None, "", names
+    readable = [f for f in found if f[4] is not None]
+    # First a bridge certificate from another installation, then the usual slot.
+    picks = ([f for f in readable if "WebConnect Bridge" in f[0]]
+             + [f for f in readable if slot_name in f[0]])
+    if len(readable) >= MIN_STORE:
+        # Otherwise any root will do, since all of the printer's TLS ends at the bridge.
+        # The one that expired first is the least likely to be missed.
+        picks += sorted((f for f in readable if f[1]), key=lambda f: f[4])
+    for name, _, off, room, _ in picks:
+        if room >= len(ca):
+            return "slot", off, room, name, names
+    return ("small" if picks else "none"), None, None, "", names
+
+
+def short_name(subject):
+    m = re.search(r"(?:^|,)(?:CN|OU|O)=((?:\\.|[^,\\])+)", subject)
+    return m.group(1) if m else subject
 
 
 class Superseded(Exception):
     """The printer address changed while the old one was being checked."""
 
 
+def read_store(con, c, ip):
+    """The memory range that holds the store, and how many bytes could not be read."""
+    blob, missing = b"", 0
+    a, hi = c["store_lo"], c["store_hi"]
+
+    def read(addr, n):
+        if cfg()["printer_ip"] != ip:           # never checked once writing has begun
+            raise Superseded
+        d = con.dump(addr, n)
+        return d if len(d) == n else None
+
+    while a < hi:
+        n = min(0x8000, hi - a)
+        d = read(a, n)
+        if d is None:                           # reply cut short: ask again in small pieces
+            d = b""
+            for off in range(0, n, 0x1000):
+                size = min(0x1000, n - off)
+                part = read(a + off, size)
+                if part is None:
+                    missing += size
+                    part = b"\x00" * size
+                d += part
+        blob += d
+        a += n
+    return blob, missing
+
+
+LAST_SCAN = ""
+
+
+def report_scan(names, missing):
+    """Log what the memory scan found, but only when it differs from last time."""
+    global LAST_SCAN
+    lines = ["found %d certificates in the printer's memory, %d KB could not be read"
+             % (len(names), missing // 1024)]
+    short = [short_name(n) for n in names]
+    lines += ["certificates: " + "; ".join(short[i:i + 5]) for i in range(0, len(short), 5)]
+    if "\n".join(lines) != LAST_SCAN:
+        LAST_SCAN = "\n".join(lines)
+        for line in lines[:12]:
+            note(line)
+
+
 def patch_printer(c, ca_pem_path):
     ip = c["printer_ip"]
     with open(ca_pem_path, "rb") as f:
         ca = f.read().strip()
-    blob = b""
     con = Console(ip, c["telnet_password"], c["debug_code"])
     try:
-        a, hi, step = c["store_lo"], c["store_hi"], 0x8000
-        while a < hi:
-            if cfg()["printer_ip"] != ip:       # never checked once writing has begun
-                raise Superseded
-            n = min(step, hi - a)
-            d = con.dump(a, n)
-            blob += d if len(d) == n else b"\x00" * n
-            a += n
-        state, off, L = find_slot(blob, c["slot_name"])
+        blob, missing = read_store(con, c, ip)
+        state, off, L, name, names = find_slot(blob, c["slot_name"], ca)
+        report_scan(names, missing)
         if state == "patched":
             return True, "The bridge certificate is installed."
-        if state != "slot":
+        if state == "small":
+            return False, "None of the printer's certificates is long enough to hold the bridge certificate."
+        if state == "none" and missing:
+            return False, ("Part of the printer's memory could not be read, so its certificate store "
+                           "was not found. Restart the printer and check again.")
+        if state == "none":
             return False, ("The printer answered, but its certificate store was not found in memory. "
-                           "This model or firmware may not be supported.")
+                           "Restart the printer and check again. If that does not help, this model or "
+                           "firmware may store it elsewhere.")
         addr = c["store_lo"] + off
-        if len(ca) > L:
-            return False, "The bridge certificate (%d B) does not fit the slot (%d B)." % (len(ca), L)
+        note("replacing %s at %#x" % (short_name(name), addr))
         new = ca + b"\n" * (L - len(ca))
         con.put(addr, new)
         ok = con.dump(addr, L) == new
@@ -688,9 +769,8 @@ class UI(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
             save_cfg(new)
-            if new["printer_ip"] != PRINTER["ip"]:
-                PRINTER.update(ip=new["printer_ip"], message="", checked_at=None,
-                               state="checking" if new["printer_ip"] else "unset")
+            PRINTER.update(ip=new["printer_ip"], message="", checked_at=None,
+                           state="checking" if new["printer_ip"] else "unset")
             note("settings saved: printer %s" % (new["printer_ip"] or "unset"))
             WAKE.set()
             return self._json(200, {})
