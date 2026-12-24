@@ -1,0 +1,16 @@
+services:
+  webconnect-bridge:
+    image: ghcr.io/YOUR_GITHUB_USER/webconnect-bridge:latest
+    build: .                      # remove to use the published image only
+    container_name: webconnect-bridge
+    # host networking keeps life simple on Linux: the printer can reach :8080
+    # directly and the container can reach the printer's telnet console.
+    network_mode: host
+    environment:
+      PRINTER_IP: "192.168.0.8"      # your printer
+      PROXY_PORT: "8080"
+      UI_PORT: "8088"
+      # TELNET_PASSWORD: "access"
+    volumes:
+      - ./data:/data                 # CA, leaf, config - keep it, don't commit it
+    restart: unless-stopped
