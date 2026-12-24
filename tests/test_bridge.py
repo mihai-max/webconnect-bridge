@@ -416,6 +416,21 @@ class Proxy(Base):
                 s.close()
                 self.assertIn(b"403", reply, (host, req))
 
+    def test_certificate_set_is_not_fetched(self):
+        dial = mock.patch.object(app, "connect", side_effect=OSError("dialled out")).start()
+        for path in ("/certset/certfile", "/CertSet/certfile?x=1", "/%63ertset/certfile", "/a/certset/certfile", "/certset/"):
+            s, reply = self.ask(b"GET http://moi.bwc.brother.com%s HTTP/1.0\r\n\r\n" % path.encode())
+            s.close()
+            self.assertIn(b"404", reply, path)
+        dial.assert_not_called()
+        self.assertEqual(app.EVENTS[-1]["level"], "info")
+        # everything else still goes out, and so does this when switched off
+        self.ask(b"GET http://moi.bwc.brother.com/certset/ver HTTP/1.0\r\n\r\n")[0].close()
+        self.assertTrue(wait_for(lambda: dial.call_count == 1))
+        mock.patch.object(app, "BLOCK_CERTSET", False).start()
+        self.ask(b"GET http://moi.bwc.brother.com/certset/certfile HTTP/1.0\r\n\r\n")[0].close()
+        self.assertTrue(wait_for(lambda: dial.call_count == 2))
+
     def test_restricted_to_listed_hosts(self):
         mock.patch.object(app, "PROXY_ALLOW", ["brother.com"]).start()
         for target in ("evil.example:443", "127.0.0.1:443", "169.254.169.254:443", "notbrother.com:443",
@@ -454,7 +469,7 @@ class Proxy(Base):
         def answer(c):
             try:
                 with up_ctx.wrap_socket(c, server_side=True) as t:
-                    t.sendall(b"echo:" + t.recv(100))
+                    t.sendall(b"HTTP/1.1 200 OK\r\n\r\necho:" + t.recv(100))
             except OSError:
                 pass
         threading.Thread(target=serve, daemon=True).start()
@@ -480,8 +495,10 @@ class Proxy(Base):
             return c.wrap_socket(s, server_hostname=host)
         with client("ALL:@SECLEVEL=0") as t:
             t.sendall(b"hello")
-            self.assertEqual(t.recv(100), b"echo:hello")
+            self.assertEqual(t.recv(100), b"HTTP/1.1 200 OK\r\n\r\necho:hello")
             self.assertEqual(t.recv(100), b"")          # closed promptly, not leaked
+        summary = "moi.bwc.brother.com: 5 B sent, 29 B received, first answer HTTP 200"
+        self.assertTrue(wait_for(lambda: summary in [e["text"] for e in app.EVENTS]), app.EVENTS[-3:])
         self.assertTrue(app.LINK["ok"])
         self.assertEqual((app.LINK["printer_tls"], app.LINK["upstream_tls"]), ("TLSv1", "TLSv1.3"))
         with self.assertRaises(ssl.SSLError):
@@ -491,13 +508,101 @@ class Proxy(Base):
         for host in ("upload.brother.com", "x" * 60 + ".brother.com", "UPLOAD.brother.com"):
             client("ALL:@SECLEVEL=0", host).close()
         self.assertEqual(before, sorted(os.listdir(TMP.name)))
+        # checking the name only after the handshake, as the printer may do, is noticed too
+        def logged(part, times=1):
+            return wait_for(lambda: sum(part in e["text"] for e in app.EVENTS) >= times, 5)
+        self.assertTrue(logged("without asking", 3))
         # a refused certificate is logged with its host and triggers a new check
         app.PRINTER.update(state="patched", checked_at=time.time() - 60)
         app.WAKE.clear()
         with self.assertRaises(ssl.SSLError):
             client("ALL:@SECLEVEL=0", "scan.brother.com", trust_ca=False)
         self.assertTrue(app.WAKE.wait(5))
-        self.assertIn("refused the secure connection for scan.brother.com", app.EVENTS[-1]["text"])
+        self.assertTrue(logged("refused the secure connection for scan.brother.com"))
+
+    def test_large_transfers_both_ways_at_once(self):
+        """Scans are megabytes, sent while the other direction may also be busy."""
+        size = 3_000_000
+        sent, answer = os.urandom(size), os.urandom(size)
+        up_ctx = app.tls_context(self.leaf, self.key)
+        trust = ssl.create_default_context(cafile=self.ca)
+        trust.check_hostname = False
+        trust.verify_flags &= ~ssl.VERIFY_X509_STRICT
+
+        def pair(ctx_server, ctx_client, version):
+            srv = socket.create_server(("127.0.0.1", 0))
+            got = []
+            t = threading.Thread(target=lambda: got.append(ctx_server.wrap_socket(srv.accept()[0], server_side=True)))
+            t.start()
+            c = ctx_client.wrap_socket(socket.create_connection(srv.getsockname(), 20))
+            t.join()
+            srv.close()
+            self.assertEqual(c.version(), version)
+            got[0].settimeout(20)
+            return got[0], c
+
+        def read(s, n):
+            out = bytearray()
+            while len(out) < n and (d := s.recv(65536)):
+                out += d
+            return bytes(out)
+
+        def once():
+            old = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            old.check_hostname, old.verify_mode = False, ssl.CERT_NONE
+            old.set_ciphers("ALL:@SECLEVEL=0")
+            old.minimum_version = old.maximum_version = ssl.TLSVersion.TLSv1
+            bridge_in, printer = pair(up_ctx, old, "TLSv1")
+            server, bridge_out = pair(up_ctx, trust, "TLSv1.3")
+            result = {}
+            work = [lambda: result.update(total=app.relay(bridge_in, bridge_out)),
+                    lambda: result.update(server=read(server, size))]
+
+            def serve():
+                server_out = memoryview(answer)
+                for i in range(0, size, 50_000):
+                    server.sendall(server_out[i:i + 50_000])
+            # the endpoints are driven half-duplex per thread; only the relay is under test
+            threads = [threading.Thread(target=w) for w in work]
+            for t in threads:
+                t.start()
+            printer.sendall(sent)
+            threads[1].join(20)
+            s = threading.Thread(target=serve)
+            s.start()
+            back = read(printer, size)
+            s.join(20)
+            server.close()
+            threads[0].join(20)
+            printer.close()
+            return result["server"] == sent, back == answer, result["total"]["bytes_up"], result["total"]["bytes_down"]
+        for _ in range(4):
+            self.assertEqual(once(), (True, True, size, size))
+
+    def test_plain_relay_with_both_sides_talking(self):
+        size = 4_000_000
+        a, b = socket.socketpair()
+        c, d = socket.socketpair()
+        done = {}
+        relay = threading.Thread(target=lambda: done.update(app.relay(b, c)))
+        relay.start()
+        left, right = os.urandom(size), os.urandom(size)
+
+        def read(s, key):
+            out = bytearray()
+            while len(out) < size and (x := s.recv(65536)):
+                out += x
+            done[key] = bytes(out)
+        threads = [threading.Thread(target=f, args=v) for f, v in (
+            (a.sendall, (left,)), (d.sendall, (right,)), (read, (a, "a")), (read, (d, "d")))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        d.close()
+        relay.join(5)
+        self.assertFalse(relay.is_alive())
+        self.assertTrue(done["a"] == right and done["d"] == left)
 
     def test_connection_slots_are_returned(self):
         free = lambda: app.CONN_SLOTS._value  # noqa: E731

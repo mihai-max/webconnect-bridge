@@ -45,6 +45,7 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | `UI_PORT` | `8088` | web UI port |
 | `PROXY_PORT` | `8080` | port the printer uses as its proxy |
 | `PROXY_ALLOW` | `brother.com,brother.co.jp,*` | domains the proxy connects to, subdomains included; `*` is any internet host |
+| `BLOCK_CERTSET` | `1` | keeps the printer from downloading Brother's certificate set, which would overwrite the bridge's certificate; `0` lets it through |
 | `UI_HOSTS` | empty | extra host names the UI may be opened under when no password is set |
 | `TELNET_PASSWORD` | `access` | the printer's telnet password |
 
@@ -62,7 +63,7 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | part | detail |
 |---|---|
 | CA + leaf | generated on first start into `/data`; SANs: `moi.bwc.brother.com`, `connections.brother.com`, `ppv.bwc.brother.com`, `mail.bwc.brother.com`. Certificates for other servers, such as scan destinations, are made on demand |
-| proxy `:8080` | accepts TLS 1.0 + legacy ciphers, re-connects upstream with modern TLS; forwards plain HTTP (the `/certset/` fetch) too |
+| proxy `:8080` | accepts TLS 1.0 + legacy ciphers, re-connects upstream with modern TLS; forwards plain HTTP too, except the certificate set download (`/certset/certfile`) |
 | patcher | telnet `23`, `SET USER 640184.571119` **twice**, finds the decrypted cert set in SDRAM, swaps one root slot for our CA (**same length**), reads back and verifies |
 | watcher | re-applies every `watch_seconds` (default 120, set in the UI) — the printer reloads the store from flash at boot |
 | web UI `:8088` | connection status, printer settings, event log, telnet log (`/telnet.log`), manual check, optional password |
@@ -71,7 +72,7 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 
 1. Container starts, generates `WebConnect Bridge Root CA` + a leaf for `moi.bwc.brother.com`, starts the proxy.
 2. The watcher patches the printer: the decrypted `/certset/certfile` bundle lives as one PEM string in SDRAM and is what the TLS client actually validates against. One root slot is replaced with our CA, keeping the string length identical so nothing shifts.
-3. Printer fetches `/certset/ver` and `/certset/certfile` through the proxy, decrypts, caches.
+3. The printer asks for `/certset/ver` and `/certset/certfile` through the proxy. The version check goes through, but the bridge answers the download with 404, so the patched set stays in place. If a printer has no certificate set yet, start once with `BLOCK_CERTSET=0`.
 4. TLS handshake: bridge presents `CN=moi.bwc.brother.com`, chain to a CA now present in the cached set → accepted → HTTP flows to Brother.
 
 If the printer later shows `06` again (it rebooted and reloaded the genuine store),

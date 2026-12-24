@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import select
 import socket
 import ssl
 import tempfile
@@ -31,7 +32,7 @@ import time
 import warnings
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -72,6 +73,9 @@ def _csv(name, default):
 UI_PASSWORD = os.environ.get("UI_PASSWORD", "")
 # Extra names the UI may be opened under when no password is set (see host_ok).
 UI_HOSTS = _csv("UI_HOSTS", "")
+# Downloading Brother's certificate set would overwrite the bridge's certificate.  The
+# version check (/certset/ver) stays: the printer makes it before every scan it sends.
+BLOCK_CERTSET = os.environ.get("BLOCK_CERTSET", "1").strip().lower() not in ("0", "false", "no", "off")
 # Domains the proxy will connect to, subdomains included.  "*" is any internet host.
 PROXY_ALLOW = _csv("PROXY_ALLOW", "brother.com,brother.co.jp,*")
 
@@ -211,6 +215,11 @@ def read_head(s, limit=8192, seconds=30):
     return d
 
 
+def is_certset_download(path):
+    path = unquote(path).lower()
+    return "/certset/" in path and not path.endswith("/certset/ver")
+
+
 class Blocked(Exception):
     pass
 
@@ -248,35 +257,71 @@ def connect(addresses, port):
                 raise
 
 
-def pump(src, dst, key, shared):
-    while True:
-        try:
-            d = src.recv(8192)
-        except TimeoutError:
-            # one direction may be quiet while the other is busy (a long scan upload)
-            if shared["client_done"] or time.monotonic() - shared["active"] > IDLE_SECONDS:
-                return
-            continue
-        except (OSError, ValueError):
-            break
-        if not d:
-            break
-        shared["active"] = time.monotonic()
-        STATS[key] += len(d)
-        try:
-            dst.sendall(d)
-        except (OSError, ValueError):
-            break
-    if key == "bytes_up":
-        shared["client_done"] = True
-
-
 def relay(client, up):
-    for s in (client, up):
-        s.settimeout(30)
-    shared = {"active": time.monotonic(), "client_done": False}
-    threading.Thread(target=pump, args=(client, up, "bytes_up", shared), daemon=True).start()
-    pump(up, client, "bytes_down", shared)
+    """Copy both ways until either side is done, and return what was transferred.
+
+    One thread does it all, because an ssl connection must not be read and written by two
+    threads at once."""
+    buf = {client: bytearray(), up: bytearray()}            # waiting to be sent to that side
+    total = {"bytes_up": 0, "bytes_down": 0, "answer": ""}
+    ended = set()                                           # sides that sent everything
+    active = time.monotonic()
+    for s in buf:
+        s.settimeout(0)
+    while True:
+        busy, blocked = False, set()
+        for src, dst, key in ((client, up, "bytes_up"), (up, client, "bytes_down")):
+            if src not in ended and len(buf[dst]) < 1 << 18:
+                try:
+                    d = src.recv(16384)
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    pass
+                except ssl.SSLWantWriteError:
+                    blocked.add(src)
+                except (OSError, ValueError):
+                    ended.add(src)
+                else:
+                    if d:
+                        busy = True
+                        buf[dst] += d
+                        STATS[key] += len(d)
+                        total[key] += len(d)
+                        if key == "bytes_down" and not total["answer"]:
+                            m = re.match(rb"HTTP/1\.[01] (\d{3})", d)
+                            total["answer"] = "HTTP " + m.group(1).decode() if m else "not HTTP"
+                    else:
+                        ended.add(src)
+            if buf[dst]:
+                try:
+                    n = dst.send(buf[dst][:16384])
+                    del buf[dst][:n]
+                    busy = True
+                except (ssl.SSLWantWriteError, BlockingIOError):
+                    blocked.add(dst)
+                except ssl.SSLWantReadError:
+                    pass
+                except (OSError, ValueError):
+                    return total
+        if busy:
+            active = time.monotonic()
+            continue
+        if up in ended and not buf[client]:
+            break
+        # a client that left may still have a request on its way to be answered
+        limit = IDLE_SECONDS if client not in ended else 30 if total["bytes_up"] else 0
+        wait = active + limit - time.monotonic()
+        if wait <= 0:
+            break
+        reading = [s for s, other in ((client, up), (up, client))
+                   if s not in ended and len(buf[other]) < 1 << 18]
+        select.select(reading, list(blocked), [], wait)
+    for s in buf:
+        if isinstance(s, ssl.SSLSocket):
+            try:
+                s.unwrap()                                  # say goodbye, without waiting for a reply
+            except (OSError, ValueError):
+                pass
+    return total
 
 
 def handle(conn, ctx):
@@ -300,6 +345,10 @@ def handle(conn, ctx):
             host, port = url.hostname, url.port or (443 if tunnel else 80)
         except ValueError:
             host, port = None, 0
+        if BLOCK_CERTSET and not tunnel and host and is_certset_download(url.path):
+            note("kept the printer's certificates: did not pass on %s" % target)
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
         try:
             addresses = resolve(host, port, 443 if tunnel else 80)
         except Blocked as e:
@@ -340,14 +389,21 @@ def handle(conn, ctx):
             return
         LINK.update(seen, ok=True, upstream_tls=up.version() or "")
         note("%s from the printer, %s to %s" % (LINK["printer_tls"], LINK["upstream_tls"], host))
-        relay(client, up)
+        done = relay(client, up)
+        if not done["bytes_up"]:
+            note("the printer left %s without asking for anything; it may not trust the certificate" % host, "error")
+            recheck_soon()
+        else:
+            answer = done["answer"] or "no answer"
+            note("%s: %d B sent, %d B received, first answer %s"
+                 % (host, done["bytes_up"], done["bytes_down"], answer),
+                 "info" if answer.startswith(("HTTP 1", "HTTP 2", "HTTP 3")) else "error")
     except Exception as e:
         STATS["errors"] += 1
         note("connection error: %r" % (e,), "error")
     finally:
         for s in reversed(socks):
             try:
-                # close() alone leaves the connection up while the other pump is reading
                 socket.socket.shutdown(s, socket.SHUT_RDWR)
             except OSError:
                 pass
