@@ -123,5 +123,12 @@ interfaces it exposes.
 
 ## License
 
-MIT, © 2026 [Mihai Laudat](https://github.com/mihai-max) — see `LICENSE`. The UI font, Archivo, is under the SIL Open Font License
-(`web/archivo-LICENSE.txt`).
+© 2026 [Mihai Laudat](https://github.com/mihai-max). Licensed under the
+[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0); see `LICENSE`.
+
+- You may use, change and share the code for noncommercial purposes. Commercial use needs separate permission.
+- If you use any part of it in other code, include the license or its URL, and this line:
+
+  > Required Notice: Copyright (c) 2026 Mihai Laudat (https://github.com/mihai-max)
+
+The UI font, Archivo, is under the SIL Open Font License (`web/archivo-LICENSE.txt`).

@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 RUN pip install --no-cache-dir "cryptography>=50,<51"
 
 WORKDIR /app
-COPY app.py /app/
+COPY app.py LICENSE /app/
 COPY web /app/web
 
 VOLUME ["/data"]
