@@ -113,7 +113,13 @@ PRINTER = {"ip": "", "state": "unset", "message": "", "checked_at": None}
 # Last attempt to reach Brother: ok is None until there has been one.
 LINK = {"ok": None, "at": None, "host": "", "printer_tls": "", "upstream_tls": "", "error": ""}
 EVENTS = []
+# How far the current check is. Reading and writing take about as long as each other.
+PROGRESS = {"percent": 0, "step": ""}
 WAKE = threading.Event()        # set to make the watcher check the printer now
+
+
+def progress(percent, step):
+    PROGRESS.update(percent=int(percent), step=step)
 
 
 def clean(text, limit=300):
@@ -417,6 +423,7 @@ class Console:
             self.s.sendall(("Modify %X %02x byte\r" % (addr + i, data[i])).encode())
             sent += 1
             if sent % 16 == 0:
+                progress(60 + 35 * sent / len(data), "Writing the certificate")
                 time.sleep(0.08); self._read(0.0)
 
     def close(self):
@@ -484,6 +491,7 @@ def read_store(con, c, ip):
         return d if len(d) == n else None
 
     while a < hi:
+        progress(10 + 50 * (a - c["store_lo"]) / (hi - c["store_lo"]), "Reading the printer's memory")
         n = min(0x8000, hi - a)
         d = read(a, n)
         if d is None:                           # reply cut short: ask again in small pieces
@@ -539,7 +547,9 @@ def patch_printer(c, ca_pem_path):
         addr = c["store_lo"] + off
         note("replacing %s at %#x" % (short_name(name), addr))
         new = ca + b"\n" * (L - len(ca))
+        progress(60, "Writing the certificate")
         con.put(addr, new)
+        progress(96, "Verifying the certificate")
         ok = con.dump(addr, L) == new
         note("patched slot %#x (%d B): %s" % (addr, L, "verified" if ok else "MISMATCH"),
              "info" if ok else "error")
@@ -560,6 +570,7 @@ def check_printer(ca_pem_path):
     if ip != PRINTER["ip"] or PRINTER["state"] == "unset":
         PRINTER.update(ip=ip, state="checking", message="", checked_at=None)
     before = PRINTER["state"], PRINTER["message"]
+    progress(2, "Connecting to the printer")
     try:
         ok, msg = patch_printer(c, ca_pem_path)
     except Superseded:
@@ -774,7 +785,7 @@ class UI(BaseHTTPRequestHandler):
             c = cfg()
             return self._json(200, {
                 "now": time.time(), "uptime": int(time.time() - STATS["started"]),
-                "printer": PRINTER, "link": LINK, "traffic": STATS, "events": list(EVENTS),
+                "printer": PRINTER, "progress": PROGRESS, "link": LINK, "traffic": STATS, "events": list(EVENTS),
                 "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
                 "password": bool(UI_PASSWORD)})
         if path == "/telnet.log":
@@ -817,6 +828,7 @@ class UI(BaseHTTPRequestHandler):
             save_cfg(new)
             PRINTER.update(ip=new["printer_ip"], message="", checked_at=None,
                            state="checking" if new["printer_ip"] else "unset")
+            progress(0, "Starting the check")
             note("settings saved: printer %s" % (new["printer_ip"] or "unset"))
             WAKE.set()
             return self._json(200, {})
@@ -824,6 +836,7 @@ class UI(BaseHTTPRequestHandler):
             if not cfg()["printer_ip"]:
                 return self._json(400, {"error": "Save the printer's address first."})
             PRINTER["state"] = "checking"
+            progress(0, "Starting the check")
             WAKE.set()
             return self._json(200, {})
         self._json(404, {"error": "Not found"})

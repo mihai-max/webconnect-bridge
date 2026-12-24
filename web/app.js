@@ -58,6 +58,11 @@ function render(s) {
   text($("headline"), headline);
   text($("detail"), detail);
 
+  const checking = printer.state === "checking";
+  $("progress").hidden = !checking;
+  $("progress-bar").value = s.progress.percent;
+  text($("progress-step"), `${s.progress.step}, ${s.progress.percent}%`);
+
   text($("stop-printer"), printer.ip || "No address");
   text($("stop-brother"), link.host || "Web Connect");
   hop($("hop-printer"), { unset: "idle", checking: "busy", patched: "ok", failed: "bad" }[printer.state],
@@ -72,8 +77,8 @@ function render(s) {
   text($("stop-bridge"), `Port ${s.settings.proxy_port}`);
   $("proxy-hint").hidden = !local;
   $("signout").hidden = !s.password;
-  $("check").disabled = printer.state === "unset" || printer.state === "checking";
-  text($("check"), printer.state === "checking" ? "Checking printer" : "Check printer now");
+  $("check").disabled = printer.state === "unset" || checking;
+  text($("check"), checking ? "Checking printer" : "Check printer now");
 
   if (!dirty) {
     form.printer_ip.value = s.settings.printer_ip;
@@ -193,6 +198,6 @@ $("signout").addEventListener("click", async () => {
 
 (async function poll() {
   if (!document.hidden) await refresh();
-  setTimeout(poll, 3000);
+  setTimeout(poll, $("progress").hidden ? 3000 : 1000);
 })();
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });

@@ -243,6 +243,19 @@ class Printer(Base):
         self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
         self.assertIn(ca, bytes(p.mem))
 
+    def test_progress_only_moves_forward(self):
+        seen = []
+        real = app.progress
+        mock.patch.object(app, "progress", lambda p, step: (seen.append((int(p), step)), real(p, step))).start()
+        self.check_once(max_dump=0x1000)
+        percents = [p for p, _ in seen]
+        self.assertEqual(percents, sorted(percents))
+        self.assertTrue(0 < percents[0] and percents[-1] <= 100)
+        self.assertEqual(list(dict.fromkeys(s for _, s in seen)),
+                         ["Connecting to the printer", "Reading the printer's memory",
+                          "Writing the certificate", "Verifying the certificate"])
+        self.assertEqual(json.loads(self.req("GET", "/status.json").body)["progress"]["percent"], percents[-1])
+
     def test_telnet_log(self):
         app.TELNET_LOG.clear()
         with mock.patch.dict(app.DEFAULTS, telnet_password="hunter2"):
