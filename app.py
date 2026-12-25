@@ -40,6 +40,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 import paperless
+import sorter
 from recording import Recorder
 
 # Old TLS and the odd serial numbers of 1990s root certificates are the point here.
@@ -61,6 +62,10 @@ DEFAULTS = {
     "watch_seconds": 120,
     "paperless_url": os.environ.get("PAPERLESS_URL", ""),
     "paperless_token": os.environ.get("PAPERLESS_TOKEN", ""),
+    "ai_provider": os.environ.get("AI_PROVIDER", ""),
+    "ai_key": os.environ.get("AI_KEY", ""),
+    "ai_model": os.environ.get("AI_MODEL", ""),
+    "ai_url": os.environ.get("AI_URL", ""),
     "sans": ["moi.bwc.brother.com", "connections.brother.com",
              "ppv.bwc.brother.com", "mail.bwc.brother.com"],
 }
@@ -270,7 +275,15 @@ def paperless_settings():
     return c["paperless_url"], c["paperless_token"]
 
 
-PAPERLESS = paperless.Menu(paperless_settings, note)
+def ai_settings():
+    c = cfg()
+    provider = c["ai_provider"] if c["ai_provider"] in (sorter.CLAUDE, sorter.COMPATIBLE) else ""
+    return sorter.Settings(provider, c["ai_key"],
+                           c["ai_model"] or (sorter.CLAUDE_MODEL if provider == sorter.CLAUDE else ""),
+                           "" if provider == sorter.CLAUDE else c["ai_url"] or sorter.OPENAI_URL)
+
+
+PAPERLESS = paperless.Menu(paperless_settings, note, ai_settings)
 
 
 class Tally:
@@ -1003,13 +1016,14 @@ class UI(BaseHTTPRequestHandler):
         if path == "/":
             return self._file("index.html")
         if path == "/status.json":
-            c = cfg()
+            c, ai = cfg(), ai_settings()
             return self._json(200, {
                 "now": time.time(), "uptime": int(time.time() - STATS["started"]),
                 "printer": PRINTER, "progress": PROGRESS, "link": LINK, "traffic": STATS, "events": list(EVENTS),
                 "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
                 "password": bool(UI_PASSWORD),
-                "paperless": {"url": c["paperless_url"], "ready": PAPERLESS.enabled()}, "recording": RECORDER.status()})
+                "paperless": {"url": c["paperless_url"], "ready": PAPERLESS.enabled()},
+                "ai": {"provider": ai.provider, "model": ai.model, "url": ai.url, "key": bool(ai.key)}, "recording": RECORDER.status()})
         if path == "/telnet.log":
             return self._send(200, "Telnet log, times in UTC.  > sent   < received   * remark\n\n"
                               + ("\n".join(TELNET_LOG) or "Nothing yet. Save a printer address first.") + "\n")
@@ -1068,6 +1082,8 @@ class UI(BaseHTTPRequestHandler):
             return self._json(200, {})
         if self.path == "/paperless":
             return self._save_paperless(form)
+        if self.path == "/ai":
+            return self._save_ai(form)
         if self.path == "/record":
             if not isinstance(form.get("on"), bool):
                 return self._json(400, {"error": "Send on as true or false."})
@@ -1084,6 +1100,40 @@ class UI(BaseHTTPRequestHandler):
             return self._json(200, {})
         self._json(404, {"error": "Not found"})
 
+
+    def _save_ai(self, form):
+        provider, key, model, url = (form.get(k, "").strip() if isinstance(form.get(k, ""), str) else ""
+                                     for k in ("provider", "key", "model", "url"))
+        old = ai_settings()
+        if not provider:
+            save_cfg({"ai_provider": "", "ai_key": "", "ai_model": "", "ai_url": ""})
+            note("sorting with AI switched off")
+            return self._json(200, {})
+        try:
+            if provider == sorter.CLAUDE:
+                url, model = "", model or sorter.CLAUDE_MODEL
+            elif provider == sorter.COMPATIBLE:
+                try:
+                    url = paperless.check_url(url or sorter.OPENAI_URL)
+                except paperless.PaperlessError:
+                    raise sorter.SortError("Enter an address like http://192.168.0.5:11434/v1.") from None
+            else:
+                raise sorter.SortError("Choose an AI service.")
+            if not re.fullmatch(r"[\w.:/@+-]{1,120}", model, re.A):
+                raise sorter.SortError("Enter the name of the model.")
+            if key and not re.fullmatch(r"[!-~]{8,500}", key):
+                raise sorter.SortError("The API key contains unexpected characters.")
+            if not key:
+                # the stored key only ever goes back to the service it was entered for
+                key = old.key if (provider, url) == (old.provider, old.url) else ""
+                if not key and (provider == sorter.CLAUDE or url == sorter.OPENAI_URL):
+                    raise sorter.SortError("Enter the API key for this service.")
+            sorter.test(sorter.Settings(provider, key, model, url))
+        except sorter.SortError as e:
+            return self._json(400, {"error": str(e)})
+        save_cfg({"ai_provider": provider, "ai_key": key, "ai_model": model, "ai_url": url})
+        note("sorting with AI is on: %s" % model)
+        return self._json(200, {})
 
     def _save_paperless(self, form):
         url, token = (form.get(k, "").strip() if isinstance(form.get(k, ""), str) else "" for k in ("url", "token"))

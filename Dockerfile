@@ -7,13 +7,13 @@ ENV PYTHONUNBUFFERED=1 \
 
 # tesseract tells which way up a scanned page is
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tesseract-ocr \
+ && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-deu \
  && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir "cryptography>=50,<51" "pypdf>=7,<8" "pillow>=13,<14"
+RUN pip install --no-cache-dir "cryptography>=50,<51" "pypdf>=7,<8" "pillow>=13,<14" "anthropic>=2.25,<3"
 
 WORKDIR /app
-COPY app.py documents.py paperless.py recording.py LICENSE COMMERCIAL.md /app/
+COPY app.py documents.py paperless.py recording.py sorter.py LICENSE COMMERCIAL.md /app/
 COPY web /app/web
 
 VOLUME ["/data"]

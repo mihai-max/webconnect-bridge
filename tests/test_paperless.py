@@ -70,6 +70,7 @@ class Brother(Server):
 
 class PaperlessServer(Server):
     documents = []
+    titles = []
     fail = 0
     names = None            # like PAPERLESS_ALLOWED_HOSTS: other names get Django's bare 400
     message = b"{}"
@@ -95,6 +96,8 @@ class PaperlessServer(Server):
             return self.answer(b"{}", code=401)
         if self.fail:
             return self.answer(self.message, code=self.fail, Location="http://elsewhere.example/")
+        m = re.search(rb'name="title"\r\n\r\n(.*?)\r\n--', body[:2000], re.S)
+        type(self).titles.append(m[1].decode() if m else None)
         m = re.search(rb'name="document"; filename="([^"]+)"\r\nContent-Type: application/pdf\r\n\r\n(.*)\r\n--[0-9a-f]+--\r\n$',
                       body, re.S)
         type(self).documents.append((self.path, m[1].decode(), m[2]))
@@ -229,14 +232,15 @@ class ScanToPaperless(t.Base):
     def setUp(self):
         super().setUp()
         Brother.seen, Brother.hang_up, PaperlessServer.documents, PaperlessServer.fail = [], False, [], 0
-        PaperlessServer.names = None
+        PaperlessServer.names, PaperlessServer.titles = None, []
         # reading text is slow and tested on its own below
         self.turns = {}
         mock.patch.object(app.paperless.documents, "turn_of", lambda data, i: self.turns.get(self.width(data, i), 0)).start()
         trust = ssl.create_default_context(cafile=self.ca)
         trust.check_hostname = False
         trust.verify_flags &= ~ssl.VERIFY_X509_STRICT
-        mock.patch.object(app.ssl, "create_default_context", lambda: trust).start()
+        real = ssl.create_default_context
+        mock.patch.object(app.ssl, "create_default_context", lambda *a, **k: real(*a, **k) if a or k else trust).start()
         self.dials = []
 
         def connect(addresses, port):
@@ -401,7 +405,7 @@ class ScanToPaperless(t.Base):
     def test_failure_halfway_says_how_much_arrived(self):
         real = paperless.send_document
 
-        def send(url, token, f, start, size, name):
+        def send(url, token, f, start, size, name, title=""):
             if name.endswith("-03.pdf"):
                 raise paperless.PaperlessError("Paperless does not answer.")
             real(url, token, f, start, size, name)
@@ -420,7 +424,7 @@ class ScanToPaperless(t.Base):
         mock.patch.object(paperless.documents, "available", lambda: False).start()
         p = Printer(self)
         self.assertIn("Scan Type", p.menu("/service/list/submit/?" + ACCOUNT, p.values(service="paperless")))
-        job = app.PAPERLESS.new_job(back="/", chosen={k: d for k, _, _, d in paperless.CHOICES}, separate=False)
+        job = app.PAPERLESS.new_job(back="/", chosen={k: d for k, _, _, d in paperless.CHOICES}, pages="one")
         p.job = p.follow(p.menu("/paperless/scan/?job=" + job, "<x/>"))
         self.assertIn("Sent to Paperless.", p.run(b"%PDF-1.3 x"))
 

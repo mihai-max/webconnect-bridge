@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 import documents
+import sorter
 
 MENU_HOST = "moi.bwc.brother.com"
 UPLOAD_HOST = "bcp.bwc.brother.com"
@@ -139,9 +140,12 @@ class Slice:
         return out
 
 
-def send_document(url, token, f, start, size, name):
+def send_document(url, token, f, start, size, name, title=""):
     mark = secrets.token_hex(16)
-    head = ('--%s\r\nContent-Disposition: form-data; name="document"; filename="%s"\r\n'
+    head = b""
+    if title:
+        head = ('--%s\r\nContent-Disposition: form-data; name="title"\r\n\r\n%s\r\n' % (mark, title)).encode()
+    head += ('--%s\r\nContent-Disposition: form-data; name="document"; filename="%s"\r\n'
             'Content-Type: application/pdf\r\n\r\n' % (mark, name)).encode()
     tail = ("\r\n--%s--\r\n" % mark).encode()
     call(url, token, "POST", "/api/documents/post_document/", lambda: Slice(f, start, size, head, tail),
@@ -176,11 +180,12 @@ CHOICES = (
 )
 
 
-def pages_screen(params, back):
+def pages_screen(params, back, can_sort=False):
     items = "\n".join('<Item value="%s">\n<Label>%s</Label>\n</Item>' % x for x in (
-        ("one", "One document"), ("separate", "One document per page")))
+        ("one", "One document"), ("separate", "One document per page"), ("sort", "Sort into documents"))
+        if x[0] != "sort" or can_sort)
     return screen('<Operations>\n<Op type="Submit" action=%s />\n<Op type="Back" action=%s />\n</Operations>\n'
-                  '<IoScreen>\n<IoObject>\n<Title>Separate the pages?</Title>\n'
+                  '<IoScreen>\n<IoObject>\n<Title>What are the pages?</Title>\n'
                   '<Selection id="pages" display="Top" imgsrc="http://%s%s" multiple="false">\n%s\n</Selection>\n'
                   '</IoObject>\n</IoScreen>'
                   % (quoteattr(PREFIX + "pages/?" + params), quoteattr(back), MENU_HOST, ICON_PATH, items))
@@ -239,8 +244,8 @@ def pages_text(n):
 class Job:
     """One document on its way from the printer to Paperless."""
 
-    def __init__(self, back, chosen, separate):
-        self.back, self.chosen, self.separate = back, chosen, separate
+    def __init__(self, back, chosen, pages):
+        self.back, self.chosen, self.pages = back, chosen, pages       # pages: one, separate or sort
         self.name = ""
         self.lock = threading.RLock()
         self.document = documents.Document() if documents.available() else None
@@ -262,8 +267,9 @@ def upload_template(name):
 class Menu:
     """The screens and uploads behind the Paperless button."""
 
-    def __init__(self, settings, note):
+    def __init__(self, settings, note, ai=lambda: sorter.Settings("", "", "", "")):
         self.settings, self.note = settings, note       # settings() -> (url, token)
+        self.ai = ai                                    # ai() -> sorter.Settings
         self.lock = threading.Lock()
         self.jobs = {}
 
@@ -304,28 +310,47 @@ class Menu:
                 job.timer.cancel()
         threading.Thread(target=self.deliver, args=(job,), daemon=True).start()
 
+    def grouping(self, job):
+        """Which pages form a document, the titles if known, and a remark for the printer."""
+        count = job.document.count
+        if job.pages == "separate":
+            return [[i] for i in range(count)], [], ""
+        if job.pages == "sort" and count > 1:
+            try:
+                found = sorter.sort(self.ai(), job.document.texts())
+                self.note("%s: %s sorted into %d documents: %s" % (job.name, pages_text(count), len(found), "; ".join(
+                    ", ".join(str(p + 1) for p in pages) for _, pages in found)))
+                return [pages for _, pages in found], [title for title, _ in found], ""
+            except Exception as e:
+                why = str(e) if isinstance(e, sorter.SortError) else "%s: %s" % (type(e).__name__, e)
+                self.note("%s could not be sorted, sending one document: %s" % (job.name, why), "error")
+                return None, [], " The pages could not be sorted."
+        return None, [], ""
+
     def deliver(self, job):
         sent = total = 0
         try:
-            pdfs, turned = [], 0
+            pdfs, turned, titles, remark = [], 0, [], ""
             if job.document and job.document.count:
                 try:
-                    pdfs, turned = job.document.build(job.separate)
+                    groups, titles, remark = self.grouping(job)
+                    pdfs, turned = job.document.build(groups)
                 except Exception as e:
                     # better the scans as they came than nothing
                     self.note("could not put %s together: %r" % (job.name, e), "error")
                     seen = {id(b): b for part in job.document.parts for b, _ in part}
-                    pdfs = [b.data for b in seen.values()]
+                    pdfs, titles = [b.data for b in seen.values()], []
             pdfs += job.whole
             total = len(pdfs)
             url, token = self.settings()
             for i, pdf in enumerate(pdfs, 1):
                 name = job.name + ("-%02d" % i if total > 1 else "") + ".pdf"
-                send_document(url, token, io.BytesIO(pdf), 0, len(pdf), name)
+                send_document(url, token, io.BytesIO(pdf), 0, len(pdf), name, titles[i - 1] if i <= len(titles) else "")
                 sent += 1
             text = "Sent to Paperless" + (" as %d documents." % total if total > 1 else ".")
             if turned:
                 text += " %s turned upright." % pages_text(turned).capitalize()
+            text += remark
             job.result = "Completed", text
             self.note("%s: %s" % (job.name, text))
         except Exception as e:
@@ -377,22 +402,23 @@ class Menu:
         params = next(iter(re.findall(r"(?:^|&)(params=dbMibKey[\w%.:~+*-]*)", url.query)), "")
         back = "/service/list/backindex/?service=onenote" + ("&" + params if params else "")
         if url.path == "/service/list/submit/" and values.get(b"service") == b"paperless":
-            return pages_screen(params, back) if documents.available() else settings_screen(params, back)
+            return pages_screen(params, back, sorter.enabled(self.ai())) if documents.available() else settings_screen(params, back)
         if not url.path.startswith(PREFIX):
             return None
         step = url.path[len(PREFIX):].strip("/")
         if step == "ask":
-            return pages_screen(params, back)
+            return pages_screen(params, back, sorter.enabled(self.ai()))
         if step == "pages":
-            pages = "separate" if values.get(b"pages") == b"separate" else "one"
+            pages = values.get(b"pages", b"").decode("latin-1")
+            pages = pages if pages in ("separate", "sort") else "one"
             return settings_screen(params, PREFIX + "ask/?" + params, pages)
         if step == "settings":
             chosen = {}
             for key, _, options, default in CHOICES:
                 value = values.get(key.encode(), b"").decode("latin-1")
                 chosen[key] = value if value in dict(options) else default
-            separate = parse_qs(url.query).get("pages") == ["separate"]
-            job = self.new_job(back=back, chosen=chosen, separate=separate)
+            pages = parse_qs(url.query).get("pages", ["one"])[0]
+            job = self.new_job(back=back, chosen=chosen, pages=pages if pages in ("separate", "sort") else "one")
             return read_screen(SYSTEM_DATE, "%sscan/?job=%s" % (PREFIX, job))
         key = parse_qs(url.query).get("job", [""])[0]
         job = self.jobs.get(key)
@@ -416,8 +442,10 @@ class Menu:
             if job.finished.wait(3):
                 return message_screen(*job.result, job.back)
             n = int(next(iter(re.findall(r"(?:^|&)n=([0-9]{1,4})(?:&|$)", url.query)), "1")) + 1
-            if n > 200:
-                return message_screen("Still sending", "Look in Paperless in a few minutes.", job.back)
+            if n > (10 if job.pages == "sort" else 200):
+                # sorting a pile can take minutes, and nobody has to wait for it here
+                return message_screen("Sorting" if job.pages == "sort" else "Still sending",
+                                      "This goes on without the printer. Look in Paperless in a few minutes.", job.back)
             return read_screen(WAIT_KEY, "%swait/?job=%s&n=%d" % (PREFIX, key, n))
         if step == "file":
             size = re.search(rb"<FileSize>([0-9]{1,10})</FileSize>", body)

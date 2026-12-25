@@ -297,7 +297,7 @@ class WebSecurity(Base):
         self.assertEqual(self.req("GET", "/").getheader("Location"), "/login")
         for path in ("/status.json", "/ca.pem", "/telnet.log", "/recording.txt", "/recording.zip", "/nope"):
             self.assertEqual(self.req("GET", path).status, 401, path)
-        for path in ("/config", "/check", "/logout", "/record", "/record/delete", "/paperless"):
+        for path in ("/config", "/check", "/logout", "/record", "/record/delete", "/paperless", "/ai"):
             self.assertEqual(self.req("POST", path, {}).status, 401, path)
         for path in ("/healthz", "/login", "/style.css"):
             self.assertEqual(self.req("GET", path).status, 200, path)

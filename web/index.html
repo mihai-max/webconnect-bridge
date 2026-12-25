@@ -105,6 +105,32 @@
       </div>
       <p class="msg" id="paperless-msg" role="status"></p>
     </form>
+    <details id="ai-box">
+      <summary>Sort piles with AI <span id="ai-state">off</span></summary>
+      <p class="hint">Adds “Sort into documents” to the printer. You scan a mixed pile, and the AI finds the pages that belong together. The recognised text of those pages goes to the service you choose.</p>
+      <form id="ai" novalidate>
+        <label for="ai_provider">AI service</label>
+        <select id="ai_provider" name="provider">
+          <option value="anthropic">Claude</option>
+          <option value="openai">OpenAI or compatible, such as Ollama</option>
+        </select>
+        <div id="ai-address">
+          <label for="ai_url">Address</label>
+          <input id="ai_url" name="url" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.openai.com/v1" aria-describedby="ai-url-hint ai-msg">
+          <p class="hint" id="ai-url-hint">Leave empty for OpenAI. Ollama uses an address like http://192.168.0.5:11434/v1, and your text stays at home.</p>
+        </div>
+        <label for="ai_model">Model</label>
+        <input id="ai_model" name="model" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="ai-msg">
+        <label for="ai_key">API key</label>
+        <input id="ai_key" name="key" type="password" autocomplete="off" aria-describedby="ai-key-hint ai-msg">
+        <p class="hint" id="ai-key-hint">From the developer console of the service. It is billed there, separately from any chat subscription.</p>
+        <div class="actions">
+          <button class="primary" type="submit">Test and save</button>
+          <button id="ai-remove" type="button" hidden>Switch off</button>
+        </div>
+        <p class="msg" id="ai-msg" role="status"></p>
+      </form>
+    </details>
   </section>
 
   <section class="recording" aria-labelledby="h-recording">

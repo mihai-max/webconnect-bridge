@@ -78,6 +78,23 @@ text in each direction to tell. Pages without enough readable text stay as they 
   from Paperless's own `PAPERLESS_URL`, or add yours to its `PAPERLESS_ALLOWED_HOSTS`.
 - `PAPERLESS_URL` and `PAPERLESS_TOKEN` set the same values from the environment.
 
+### Sort piles with AI (optional)
+
+Off by default. Open *Sort piles with AI* in the web UI and enter a service, a model and an API key. The
+printer then also offers **Sort into documents**: scan a mixed pile, and an AI model finds the pages that
+belong to the same document. Each document arrives in Paperless as its own PDF with a suggested title.
+
+- **Services:** Claude, or OpenAI and compatible services such as a local Ollama.
+- **What is sent:** the recognised text of the pages in that pile, not the images. Text recognition runs on
+  the bridge and knows German and English. With a local model, nothing leaves your network.
+- **Claude Opus 5.6**, the default for Claude, requires 30-day data retention by Anthropic. If it declines a
+  request by mistake, Anthropic answers it with another Claude model.
+- **Check the result.** The bridge makes sure that every page ends up in exactly one document, but the model
+  can still group pages wrongly. The activity log lists which pages went together.
+- If anything goes wrong, the whole pile is sent as one document.
+
+The settings can also come from `AI_PROVIDER` (`anthropic` or `openai`), `AI_KEY`, `AI_MODEL` and `AI_URL`.
+
 ## Traffic recording
 
 The switch under *Traffic recording* keeps a decrypted copy of what the printer and the servers
@@ -135,7 +152,7 @@ docker build -t webconnect-bridge .
 ## Tests
 
 ```sh
-pip install "cryptography>=50,<51" "pypdf>=7,<8" "pillow>=13,<14"
+pip install "cryptography>=50,<51" "pypdf>=7,<8" "pillow>=13,<14" "anthropic>=2.25,<3"
 python -m unittest discover tests
 ```
 

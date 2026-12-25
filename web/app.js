@@ -81,9 +81,7 @@ function render(s) {
   text($("check"), checking ? "Checking printer" : "Check printer now");
 
   renderRecording(s.recording, s.password);
-  if (!paperlessDirty) paperless.url.value = s.paperless.url;
-  paperless.token.placeholder = s.paperless.ready ? "Saved" : "";
-  $("paperless-remove").hidden = !s.paperless.ready;
+  renderServices(s);
 
   if (!dirty) {
     form.printer_ip.value = s.settings.printer_ip;
@@ -206,40 +204,82 @@ $("check").addEventListener("click", async () => {
   }
 });
 
-const paperless = $("paperless");
-let paperlessDirty = false;
-
-async function savePaperless(body, done) {
-  const buttons = paperless.querySelectorAll("button");
-  const say = (value, error = false) => {
-    text($("paperless-msg"), value);
-    $("paperless-msg").classList.toggle("error", error);
+// The Paperless and AI forms work alike: test on the server, then save.
+function serviceForm(id, path) {
+  const f = $(id);
+  const own = { form: f, dirty: false };
+  own.say = (value, error = false) => {
+    text($(`${id}-msg`), value);
+    $(`${id}-msg`).classList.toggle("error", error);
   };
-  buttons.forEach((b) => { b.disabled = true; });
-  say(body.url ? "Testing the connection" : "");
-  try {
-    await post("/paperless", body);
-    paperless.token.value = "";
-    paperlessDirty = false;
-    say(done);
-    await refresh();
-  } catch (err) {
-    say(problem(err), true);
-  }
-  buttons.forEach((b) => { b.disabled = false; });
+  own.save = async (body, done, busy = "Testing the connection") => {
+    const buttons = f.querySelectorAll("button");
+    buttons.forEach((b) => { b.disabled = true; });
+    own.say(busy);
+    try {
+      await post(path, body);
+      f.querySelector("[type=password]").value = "";
+      own.dirty = false;
+      own.say(done);
+      await refresh();
+    } catch (err) {
+      own.say(problem(err), true);
+    }
+    buttons.forEach((b) => { b.disabled = false; });
+  };
+  f.addEventListener("input", () => { own.dirty = true; own.say(""); });
+  return own;
 }
-paperless.addEventListener("input", () => { paperlessDirty = true; text($("paperless-msg"), ""); });
-paperless.addEventListener("submit", (e) => {
+
+const paperless = serviceForm("paperless", "/paperless");
+paperless.form.addEventListener("submit", (e) => {
   e.preventDefault();
-  if (!paperless.url.value.trim()) {
-    text($("paperless-msg"), "Enter the address of Paperless.");
-    $("paperless-msg").classList.add("error");
-    return paperless.url.focus();
+  const { url, token } = paperless.form;
+  if (!url.value.trim()) {
+    paperless.say("Enter the address of Paperless.", true);
+    return url.focus();
   }
-  savePaperless({ url: paperless.url.value, token: paperless.token.value },
+  paperless.save({ url: url.value, token: token.value },
     "Connected. Open Web Connect on the printer again to see the Paperless button.");
 });
-$("paperless-remove").addEventListener("click", () => savePaperless({ url: "" }, "Paperless removed."));
+$("paperless-remove").addEventListener("click", () => paperless.save({ url: "" }, "Paperless removed.", ""));
+
+const ai = serviceForm("ai", "/ai");
+const CLAUDE_MODEL = "claude-opus-5-6";
+function showProvider() {
+  const claude = ai.form.provider.value === "anthropic";
+  $("ai-address").hidden = claude;
+  ai.form.model.placeholder = claude ? CLAUDE_MODEL : "";
+}
+ai.form.provider.addEventListener("change", () => {
+  ai.form.model.value = "";
+  ai.form.url.value = "";
+  ai.form.key.placeholder = "";
+  showProvider();
+});
+ai.form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const { provider, url, model, key } = ai.form;
+  ai.save({ provider: provider.value, url: url.value, model: model.value, key: key.value },
+    "Connected. The printer now offers “Sort into documents”.");
+});
+$("ai-remove").addEventListener("click", () => ai.save({ provider: "" }, "Sorting with AI is off.", ""));
+
+function renderServices(s) {
+  if (!paperless.dirty) paperless.form.url.value = s.paperless.url;
+  paperless.form.token.placeholder = s.paperless.ready ? "Saved" : "";
+  $("paperless-remove").hidden = !s.paperless.ready;
+
+  const on = Boolean(s.ai.provider);
+  text($("ai-state"), on ? "on" : "off");
+  $("ai-remove").hidden = !on;
+  if (ai.dirty) return;
+  if (on) ai.form.provider.value = s.ai.provider;
+  ai.form.url.value = s.ai.url;
+  ai.form.model.value = s.ai.model;
+  ai.form.key.placeholder = s.ai.key ? "Saved" : "";
+  showProvider();
+}
 
 async function recordAction(path, body) {
   try {

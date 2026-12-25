@@ -58,16 +58,22 @@ def upright_turn(image, dpi):
     return 0
 
 
-def look(page):
-    """Clockwise turn for one scanned page."""
+def scanned_image(page, size):
+    """The scanned image of a page in grey, at most this large, and its resolution."""
     images = [i.image for i in page.images]
     if not images:
-        return 0
+        return None, 0
     image = max(images, key=lambda i: i.width * i.height)
     dpi = image.width / (float(page.mediabox.width) / 72)
     before, image = image.width, image.convert("L")
-    image.thumbnail((2400, 2400))                       # about 200 dpi for A4
-    return upright_turn(image, max(70, round(dpi * image.width / before)))
+    image.thumbnail((size, size))
+    return image, max(70, round(dpi * image.width / before))
+
+
+def look(page):
+    """Clockwise turn for one scanned page."""
+    image, dpi = scanned_image(page, 2400)              # about 200 dpi for A4
+    return upright_turn(image, dpi) if image else 0
 
 
 def turn_of(data, index):
@@ -75,6 +81,19 @@ def turn_of(data, index):
         return look(PdfReader(io.BytesIO(data)).pages[index])
     except Exception:           # no tesseract, odd image, timeout: leave the page as it is
         return 0
+
+
+def text_of(data, index, turn):
+    """Recognised text of a page, empty if there is none; turn is the pending result of turn_of."""
+    try:
+        image, dpi = scanned_image(PdfReader(io.BytesIO(data)).pages[index], 3500)
+        if not image:
+            return ""
+        if turn.result():
+            image = image.rotate(-turn.result(), expand=True)
+        return tesseract(image, dpi, "--psm", "3", "-l", "deu+eng").strip()
+    except Exception:
+        return ""
 
 
 class Batch:
@@ -121,8 +140,14 @@ class Document:
         self.size += len(batch.data)
         self.can_add_backs = False
 
-    def build(self, separate, wait=300):
-        """The finished PDFs and the number of pages that were turned."""
+    def texts(self, wait=900):
+        """Recognised text of every page, in reading order."""
+        end = time.monotonic() + wait
+        jobs = [POOL.submit(text_of, batch.data, i, batch.turns[i]) for part in self.parts for batch, i in part]
+        return [j.result(max(0, end - time.monotonic())) for j in jobs]
+
+    def build(self, groups=None, wait=300):
+        """One PDF for each group of page numbers, or a single one; and how many pages were turned."""
         end = time.monotonic() + wait
         pages, turned = [p for part in self.parts for p in part], 0
         readers, turns = {}, []
@@ -134,17 +159,19 @@ class Document:
             turns.append(turn)
             turned += bool(turn)
             readers.setdefault(id(batch), PdfReader(io.BytesIO(batch.data)))
-        if len(self.parts) == 1 and len(readers) == 1 and not turned and (len(pages) == 1 or not separate):
+        groups = groups or [range(len(pages))]
+        if len(groups) == 1 and list(groups[0]) == list(range(len(pages))) and len(readers) == 1 and not turned:
             return [pages[0][0].data], 0                # nothing to change: the scan as it came
-        out, writer = [], PdfWriter()
-        for (batch, i), turn in zip(pages, turns):
-            page = writer.add_page(readers[id(batch)].pages[i])
-            if turn:
-                page.rotation = turn
-            if separate:
-                out.append(finish(writer))
-                writer = PdfWriter()
-        return (out if separate else [finish(writer)]), turned
+        out = []
+        for group in groups:
+            writer = PdfWriter()
+            for n in group:
+                batch, i = pages[n]
+                page = writer.add_page(readers[id(batch)].pages[i])
+                if turns[n]:
+                    page.rotation = turns[n]
+            out.append(finish(writer))
+        return out, turned
 
 
 def finish(writer):
