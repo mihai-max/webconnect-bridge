@@ -92,6 +92,11 @@
   <section class="paperless" aria-labelledby="h-paperless">
     <h2 id="h-paperless">Scan to Paperless-ngx</h2>
     <p class="hint">Adds a Paperless button to the Web Connect menu on the printer. Those scans go from the bridge straight to Paperless.</p>
+    <div id="people-box" hidden>
+      <h3 id="h-people">Who receives scans</h3>
+      <ul id="people" aria-labelledby="h-people"></ul>
+      <p class="hint">With more than one person, the printer asks who a scan is for. To add someone, enter their API token below. That person becomes the owner in Paperless.</p>
+    </div>
     <form id="paperless" novalidate>
       <label for="paperless_url">Paperless address</label>
       <input id="paperless_url" name="url" type="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.0.5:8000" aria-describedby="paperless-url-hint paperless-msg">
@@ -99,6 +104,9 @@
       <label for="paperless_token">API token</label>
       <input id="paperless_token" name="token" type="password" autocomplete="off" aria-describedby="paperless-token-hint paperless-msg">
       <p class="hint" id="paperless-token-hint">In Paperless, open your profile from the user menu and copy the API token.</p>
+      <label for="paperless_name">Name on the printer</label>
+      <input id="paperless_name" name="name" autocomplete="off" maxlength="30" aria-describedby="paperless-name-hint paperless-msg">
+      <p class="hint" id="paperless-name-hint">Leave empty to use the name from Paperless.</p>
       <div class="actions">
         <button class="primary" type="submit">Test and save</button>
         <button id="paperless-remove" type="button" hidden>Remove Paperless</button>

@@ -4,6 +4,7 @@ Brother's server draws the printer's screens with XML and tells it where to uplo
 adds a button to that menu and answers everything behind it here, so those scans go to
 Paperless-ngx and never to Brother.  All other traffic passes through unchanged.
 """
+import hashlib
 import http.client
 import io
 import json
@@ -14,6 +15,7 @@ import ssl
 import tempfile
 import threading
 import time
+from collections import namedtuple
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape, quoteattr
@@ -26,6 +28,8 @@ UPLOAD_HOST = "bcp.bwc.brother.com"
 PREFIX = "/paperless/"
 ICON_PATH = PREFIX + "icon.jpg"
 MAX_SCAN = 500 << 20
+MAX_PEOPLE = 20
+MAX_NAME = 30
 MAX_DOCUMENT = 600 << 20        # all runs of one document together
 ANSWER_SECONDS = 300            # without an answer on the printer, the scan is sent as it is
 SCAN_SECONDS = 1800
@@ -33,6 +37,10 @@ WAIT_KEY = "1.3.6.1.4.1.2435.2.3.9.4.2.1.5.1.2.65.1.100.0"  # what Brother has i
 SMALL = 1 << 20
 SYSTEM_DATE = "1.3.6.1.2.1.25.1.2.0"            # the printer's clock
 BOUNDARY = "----BRIDGEPAPERLESS"
+
+
+# Someone who receives scans. Paperless makes the user of the token the owner of a document.
+Person = namedtuple("Person", "id name token")
 
 
 class PaperlessError(Exception):
@@ -122,6 +130,32 @@ def test(url, token):
     raise PaperlessError("Something answers at that address, but it is not Paperless.")
 
 
+def identify(url, token, name=""):
+    """The person behind a token. A name is only needed if Paperless does not tell it."""
+    try:
+        user = json.loads(call(url, token, "GET", "/api/ui_settings/", timeout=10))["user"]
+        login, known = str(user["username"]), str(user.get("first_name") or user["username"])
+    except (PaperlessError, ValueError, KeyError, TypeError, AttributeError):
+        login = known = ""                              # not every user may read this
+    name = " ".join("".join(ch if ch.isprintable() else " " for ch in name or known).split())[:MAX_NAME].strip()
+    if not name:
+        raise PaperlessError("Paperless does not tell whose token this is. Enter a name.")
+    key = "user:" + login if login else "name:" + name.lower()
+    return Person(hashlib.sha256(key.encode()).hexdigest()[:12], name, token)
+
+
+def add_person(people, new):
+    """The list with someone added, or updated if they are already in it."""
+    if any(p.name.lower() == new.name.lower() and p.id != new.id for p in people):
+        raise PaperlessError("There is already someone called %s. Enter another name." % new.name)
+    out = [new if p.id == new.id else p for p in people]
+    if new not in out:
+        out.append(new)
+    if len(out) > MAX_PEOPLE:
+        raise PaperlessError("No more than %d people are possible." % MAX_PEOPLE)
+    return out
+
+
 class Slice:
     """Part of a file between a prefix and a suffix, readable by http.client."""
 
@@ -180,15 +214,25 @@ CHOICES = (
 )
 
 
-def pages_screen(params, back, can_sort=False):
-    items = "\n".join('<Item value="%s">\n<Label>%s</Label>\n</Item>' % x for x in (
-        ("one", "One document"), ("separate", "One document per page"), ("sort", "Sort into documents"))
-        if x[0] != "sort" or can_sort)
+def list_screen(title, field, items, action, back):
+    """A question with one answer."""
     return screen('<Operations>\n<Op type="Submit" action=%s />\n<Op type="Back" action=%s />\n</Operations>\n'
-                  '<IoScreen>\n<IoObject>\n<Title>What are the pages?</Title>\n'
-                  '<Selection id="pages" display="Top" imgsrc="http://%s%s" multiple="false">\n%s\n</Selection>\n'
+                  '<IoScreen>\n<IoObject>\n<Title>%s</Title>\n'
+                  '<Selection id="%s" display="Top" imgsrc="http://%s%s" multiple="false">\n%s\n</Selection>\n'
                   '</IoObject>\n</IoScreen>'
-                  % (quoteattr(PREFIX + "pages/?" + params), quoteattr(back), MENU_HOST, ICON_PATH, items))
+                  % (quoteattr(action), quoteattr(back), escape(title), field, MENU_HOST, ICON_PATH, "\n".join(
+                      '<Item value="%s">\n<Label>%s</Label>\n</Item>' % (value, escape(label)) for value, label in items)))
+
+
+def who_screen(people, params, back):
+    return list_screen("Who is it for?", "who", [(p.id, p.name) for p in people], PREFIX + "who/?" + params, back)
+
+
+def pages_screen(params, back, can_sort=False):
+    items = [("one", "One document"), ("separate", "One document per page")]
+    if can_sort:
+        items.append(("sort", "Sort into documents"))
+    return list_screen("What are the pages?", "pages", items, PREFIX + "pages/?" + params, back)
 
 
 def settings_screen(params, back, pages="one"):
@@ -244,7 +288,8 @@ def pages_text(n):
 class Job:
     """One document on its way from the printer to Paperless."""
 
-    def __init__(self, back, chosen, pages):
+    def __init__(self, back, chosen, pages, person, shared=False):
+        self.person, self.shared = person, shared       # shared: other people use the button too
         self.back, self.chosen, self.pages = back, chosen, pages       # pages: one, separate or sort
         self.name = ""
         self.lock = threading.RLock()
@@ -268,7 +313,7 @@ class Menu:
     """The screens and uploads behind the Paperless button."""
 
     def __init__(self, settings, note, ai=lambda: sorter.Settings("", "", "", "")):
-        self.settings, self.note = settings, note       # settings() -> (url, token)
+        self.settings, self.note = settings, note       # settings() -> (url, list of Person)
         self.ai = ai                                    # ai() -> sorter.Settings
         self.lock = threading.Lock()
         self.jobs = {}
@@ -342,12 +387,13 @@ class Menu:
                     pdfs, titles = [b.data for b in seen.values()], []
             pdfs += job.whole
             total = len(pdfs)
-            url, token = self.settings()
+            url, token = self.settings()[0], job.person.token
             for i, pdf in enumerate(pdfs, 1):
                 name = job.name + ("-%02d" % i if total > 1 else "") + ".pdf"
                 send_document(url, token, io.BytesIO(pdf), 0, len(pdf), name, titles[i - 1] if i <= len(titles) else "")
                 sent += 1
-            text = "Sent to Paperless" + (" as %d documents." % total if total > 1 else ".")
+            text = "Sent to Paperless%s%s." % (" for " + job.person.name if job.shared else "",
+                                               " as %d documents" % total if total > 1 else "")
             if turned:
                 text += " %s turned upright." % pages_text(turned).capitalize()
             text += remark
@@ -400,25 +446,39 @@ class Menu:
         values = dict(re.findall(rb"<Key>([\w.]+)</Key>\s*<(?:Hex)?Value>([^<]*)<", body))
         # the printer's reference to its own stored accounts, handed back when returning to the menu
         params = next(iter(re.findall(r"(?:^|&)(params=dbMibKey[\w%.:~+*-]*)", url.query)), "")
-        back = "/service/list/backindex/?service=onenote" + ("&" + params if params else "")
+        menu = "/service/list/backindex/?service=onenote" + ("&" + params if params else "")
+        people = self.settings()[1]
+        chosen_id = next(iter(re.findall(r"(?:^|&)who=([0-9a-f]{12})(?:&|$)", url.query)), "")
+        step = url.path[len(PREFIX):].strip("/") if url.path.startswith(PREFIX) else ""
         if url.path == "/service/list/submit/" and values.get(b"service") == b"paperless":
-            return pages_screen(params, back, sorter.enabled(self.ai())) if documents.available() else settings_screen(params, back)
-        if not url.path.startswith(PREFIX):
+            step = "ask"
+        elif not url.path.startswith(PREFIX):
             return None
-        step = url.path[len(PREFIX):].strip("/")
+        if step == "who":
+            chosen_id, step = values.get(b"who", b"").decode("latin-1"), "ask"
+        person = people[0] if len(people) == 1 else next((p for p in people if p.id == chosen_id), None)
+        start = "&".join(x for x in (params, "who=" + person.id if person else "") if x)
+        back = menu
+        if step in ("ask", "pages", "settings") and not person:
+            return who_screen(people, params, menu)
+        if step == "ask" and documents.available():
+            return pages_screen(start, PREFIX + "people/?" + params if len(people) > 1 else menu,
+                                sorter.enabled(self.ai()))
         if step == "ask":
-            return pages_screen(params, back, sorter.enabled(self.ai()))
+            return settings_screen(start, menu)
+        if step == "people":
+            return who_screen(people, params, menu)
         if step == "pages":
             pages = values.get(b"pages", b"").decode("latin-1")
-            pages = pages if pages in ("separate", "sort") else "one"
-            return settings_screen(params, PREFIX + "ask/?" + params, pages)
+            return settings_screen(start, PREFIX + "ask/?" + start, pages if pages in ("separate", "sort") else "one")
         if step == "settings":
             chosen = {}
             for key, _, options, default in CHOICES:
                 value = values.get(key.encode(), b"").decode("latin-1")
                 chosen[key] = value if value in dict(options) else default
             pages = parse_qs(url.query).get("pages", ["one"])[0]
-            job = self.new_job(back=back, chosen=chosen, pages=pages if pages in ("separate", "sort") else "one")
+            job = self.new_job(back=menu, chosen=chosen, pages=pages if pages in ("separate", "sort") else "one",
+                               person=person, shared=len(people) > 1)
             return read_screen(SYSTEM_DATE, "%sscan/?job=%s" % (PREFIX, job))
         key = parse_qs(url.query).get("job", [""])[0]
         job = self.jobs.get(key)

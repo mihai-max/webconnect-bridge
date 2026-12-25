@@ -222,10 +222,13 @@ function serviceForm(id, path) {
       own.dirty = false;
       own.say(done);
       await refresh();
+      return true;
     } catch (err) {
       own.say(problem(err), true);
+      return false;
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
     }
-    buttons.forEach((b) => { b.disabled = false; });
   };
   f.addEventListener("input", () => { own.dirty = true; own.say(""); });
   return own;
@@ -234,13 +237,16 @@ function serviceForm(id, path) {
 const paperless = serviceForm("paperless", "/paperless");
 paperless.form.addEventListener("submit", (e) => {
   e.preventDefault();
+  // form.name is the name of the form itself, so ask for the field by id
   const { url, token } = paperless.form;
+  const name = $("paperless_name");
   if (!url.value.trim()) {
     paperless.say("Enter the address of Paperless.", true);
     return url.focus();
   }
-  paperless.save({ url: url.value, token: token.value },
-    "Connected. Open Web Connect on the printer again to see the Paperless button.");
+  paperless.save({ url: url.value, token: token.value, name: name.value },
+    token.value ? "Saved. Open Web Connect on the printer again to see the change." : "The connection works.")
+    .then((ok) => { if (ok) name.value = ""; });
 });
 $("paperless-remove").addEventListener("click", () => paperless.save({ url: "" }, "Paperless removed.", ""));
 
@@ -265,9 +271,40 @@ ai.form.addEventListener("submit", (e) => {
 });
 $("ai-remove").addEventListener("click", () => ai.save({ provider: "" }, "Sorting with AI is off.", ""));
 
+let shownPeople = "";
+function renderPeople(people) {
+  $("people-box").hidden = !people.length;
+  const key = JSON.stringify(people);
+  if (key === shownPeople) return;
+  shownPeople = key;
+  $("people").replaceChildren(...people.map(({ id, name }) => {
+    const row = document.createElement("li");
+    const label = document.createElement("span");
+    const remove = document.createElement("button");
+    label.textContent = name;
+    remove.type = "button";
+    remove.className = "quiet";
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${name}`);
+    remove.addEventListener("click", async () => {
+      remove.disabled = true;
+      try {
+        await post("/paperless/remove", { id });
+        paperless.say(`${name} removed.`);
+        await refresh();
+      } catch (err) {
+        paperless.say(problem(err), true);
+        remove.disabled = false;
+      }
+    });
+    row.append(label, remove);
+    return row;
+  }));
+}
+
 function renderServices(s) {
   if (!paperless.dirty) paperless.form.url.value = s.paperless.url;
-  paperless.form.token.placeholder = s.paperless.ready ? "Saved" : "";
+  renderPeople(s.paperless.people);
   $("paperless-remove").hidden = !s.paperless.ready;
 
   const on = Boolean(s.ai.provider);

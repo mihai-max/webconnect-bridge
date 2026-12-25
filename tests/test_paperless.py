@@ -71,6 +71,7 @@ class Brother(Server):
 class PaperlessServer(Server):
     documents = []
     titles = []
+    owners = []
     fail = 0
     names = None            # like PAPERLESS_ALLOWED_HOSTS: other names get Django's bare 400
     message = b"{}"
@@ -81,9 +82,19 @@ class PaperlessServer(Server):
         self.answer(b"<h1>Bad Request (400)</h1>", "text/html", 400)
         return True
 
+    people = {}             # token: (login, first name); a login of None may not read its own name
+
     def do_GET(self):
         if self.refused():
             return None
+        token = self.headers.get("Authorization", "").removeprefix("Token ")
+        if token in self.people:
+            login, first = self.people[token]
+            if self.path != "/api/ui_settings/":
+                return self.answer(b'{"count": 3}')
+            if login is None:
+                return self.answer(b"{}", code=403)
+            return self.answer(json.dumps({"user": {"username": login, "first_name": first}}).encode())
         if self.headers.get("Authorization") != "Token " + TOKEN:
             return self.answer(b"{}", code=401)
         self.answer(b'{"count": 3}')
@@ -92,8 +103,10 @@ class PaperlessServer(Server):
         body = self.body()
         if self.refused():
             return None
-        if self.headers.get("Authorization") != "Token " + TOKEN:
+        token = self.headers.get("Authorization", "").removeprefix("Token ")
+        if token != TOKEN and token not in self.people:
             return self.answer(b"{}", code=401)
+        type(self).owners.append(token)
         if self.fail:
             return self.answer(self.message, code=self.fail, Location="http://elsewhere.example/")
         m = re.search(rb'name="title"\r\n\r\n(.*?)\r\n--', body[:2000], re.S)
@@ -233,6 +246,7 @@ class ScanToPaperless(t.Base):
         super().setUp()
         Brother.seen, Brother.hang_up, PaperlessServer.documents, PaperlessServer.fail = [], False, [], 0
         PaperlessServer.names, PaperlessServer.titles = None, []
+        PaperlessServer.owners, PaperlessServer.people = [], {}
         # reading text is slow and tested on its own below
         self.turns = {}
         mock.patch.object(app.paperless.documents, "turn_of", lambda data, i: self.turns.get(self.width(data, i), 0)).start()
@@ -247,7 +261,7 @@ class ScanToPaperless(t.Base):
             self.dials.append(addresses)
             return socket.create_connection(self.brother.server_address, 10)
         mock.patch.object(app, "connect", connect).start()
-        self.addCleanup(app.save_cfg, {"paperless_url": "", "paperless_token": ""})
+        self.addCleanup(app.save_cfg, {"paperless_url": "", "paperless_token": "", "paperless_people": []})
         app.save_cfg({"paperless_url": self.url, "paperless_token": TOKEN})
 
     def test_scan_reaches_paperless_and_not_brother(self):
@@ -414,6 +428,86 @@ class ScanToPaperless(t.Base):
         self.assertIn("Not sent", end)
         self.assertIn("Only 2 of 4 documents were sent.", end)
 
+    ANNA, BEN = "a" * 40, "b" * 40
+
+    def add(self, token, name="", url=None):
+        r = self.req("POST", "/paperless", {"url": url or self.url, "token": token, "name": name})
+        return json.loads(r.body).get("error", "")
+
+    def names(self):
+        return [p["name"] for p in json.loads(self.req("GET", "/status.json").body)["paperless"]["people"]]
+
+    def test_choosing_who_receives_a_scan(self):
+        PaperlessServer.people = {TOKEN: ("mihai", ""), self.ANNA: ("anna", "Anna"), self.BEN: (None, "")}
+        self.assertEqual(self.names(), ["Default"])                     # from an earlier version
+        self.assertEqual(self.add(self.ANNA), "")
+        self.assertEqual(self.add(self.BEN, "Ben <3 & Co"), "")
+        self.assertEqual(self.names(), ["mihai", "Anna", "Ben <3 & Co"])
+        for name, token in (("Anna", self.ANNA), ("Ben &lt;3 &amp; Co", self.BEN), ("mihai", TOKEN)):
+            p = Printer(self)
+            p.menu("/start/judge/", "<x/>")
+            who = p.menu("/service/list/submit/?" + ACCOUNT, p.values(service="paperless"))
+            self.assertIn("Who is it for?", who)
+            key = re.search(r'<Item value="([0-9a-f]+)">\s*<Label>%s</Label>' % re.escape(name), who)[1]
+            ask = p.menu(link(who, r'type="Submit" action="([^"]+)"'), p.values(who=key))
+            self.assertIn("One document per page", ask)
+            self.assertEqual(p.menu(link(ask, r'type="Back" action="([^"]+)"')), who)
+            form = p.menu(link(ask, r'type="Submit" action="([^"]+)"'), p.values(pages="one"))
+            self.assertEqual(p.menu(link(form, r'type="Back" action="([^"]+)"')), ask)
+            p.job = p.follow(p.menu(link(form, r'type="Submit" action="([^"]+)"'), p.values()))
+            p.choose(p.run(self.document(1)), "more")                   # stays with the same person
+            self.assertIn("Sent to Paperless for %s." % name, p.choose(p.run(self.document(1)), "send"))
+            self.assertEqual(PaperlessServer.owners[-1], token)
+
+    def test_no_question_for_one_person(self):
+        p = Printer(self)
+        self.assertIn("Sent to Paperless.", p.scan(self.document(1)))
+        self.assertIn("One document per page", p.question)
+
+    def test_choice_that_is_not_in_the_list(self):
+        PaperlessServer.people = {self.ANNA: ("anna", "Anna")}
+        self.add(self.ANNA)
+        p = Printer(self)
+        for who in ("", "f" * 12, "<x>"):
+            self.assertIn("Who is it for?", p.menu("/paperless/who/?" + ACCOUNT, p.values(who=who)))
+        for step in ("ask", "pages", "settings"):
+            self.assertIn("Who is it for?", p.menu("/paperless/%s/?who=%s" % (step, "f" * 12), "<x/>"))
+
+    def test_scan_survives_removal_of_the_person(self):
+        PaperlessServer.people = {self.ANNA: ("anna", "Anna")}
+        self.add(self.ANNA)
+        anna = app.paperless_settings()[1][-1]
+        p = Printer(self)
+        form = p.menu(link(p.menu("/paperless/who/?" + ACCOUNT, p.values(who=anna.id)), r'type="Submit" action="([^"]+)"'), "<x/>")
+        p.job = p.follow(p.menu(link(form, r'type="Submit" action="([^"]+)"'), p.values()))
+        end = p.run(self.document(1))
+        self.assertEqual(self.req("POST", "/paperless/remove", {"id": anna.id}).status, 200)
+        self.assertIn("for Anna", p.choose(end, "send"))
+        self.assertEqual(PaperlessServer.owners, [self.ANNA])
+
+    def test_managing_people(self):
+        new = "c" * 40
+        PaperlessServer.people = {TOKEN: ("mihai", ""), self.ANNA: ("anna", "Anna"), new: ("anna", "Anna")}
+        self.add(self.ANNA)
+        self.assertEqual(self.add(new, "Annika"), "")                   # a new token for the same user
+        self.assertEqual([(p.name, p.token) for p in app.paperless_settings()[1]], [("mihai", TOKEN), ("Annika", new)])
+        self.assertIn("already someone called MIHAI", self.add(new, "MIHAI"))
+        self.assertIn("refused", self.add("d" * 40))
+        self.assertEqual(self.add(""), "")                              # only tests the connection
+        self.assertEqual(len(self.names()), 2)
+        PaperlessServer.people.pop(new)
+        self.assertIn("Annika: Paperless refused the token", self.add(""))
+        # tokens never move to another address
+        PaperlessServer.owners = []
+        self.assertIn("Enter the API token", self.add("", url="http://localhost:%d" % self.paper.server_address[1]))
+        for person in app.paperless_settings()[1]:
+            self.assertTrue(app.PAPERLESS.enabled())
+            self.assertEqual(self.req("POST", "/paperless/remove", {"id": person.id}).status, 200)
+        self.assertFalse(app.PAPERLESS.enabled())
+        self.assertEqual(self.req("POST", "/paperless/remove", {"id": "x"}).status, 404)
+        body = self.req("GET", "/status.json").body
+        self.assertNotIn(TOKEN.encode(), body)
+
     def test_back_from_the_settings_returns_to_the_question(self):
         p = Printer(self)
         p.scan(self.document(1))
@@ -424,7 +518,8 @@ class ScanToPaperless(t.Base):
         mock.patch.object(paperless.documents, "available", lambda: False).start()
         p = Printer(self)
         self.assertIn("Scan Type", p.menu("/service/list/submit/?" + ACCOUNT, p.values(service="paperless")))
-        job = app.PAPERLESS.new_job(back="/", chosen={k: d for k, _, _, d in paperless.CHOICES}, pages="one")
+        job = app.PAPERLESS.new_job(back="/", chosen={k: d for k, _, _, d in paperless.CHOICES}, pages="one",
+                                    person=app.paperless_settings()[1][0])
         p.job = p.follow(p.menu("/paperless/scan/?job=" + job, "<x/>"))
         self.assertIn("Sent to Paperless.", p.run(b"%PDF-1.3 x"))
 
@@ -507,7 +602,7 @@ class ScanToPaperless(t.Base):
         self.assertEqual(Brother.seen, [])
 
     def test_values_are_escaped(self):
-        menu = paperless.Menu(lambda: ("http://x", TOKEN), app.note)
+        menu = paperless.Menu(lambda: ("http://x", [paperless.Person("a" * 12, "x", TOKEN)]), app.note)
         for target in ('/service/list/submit/?params=dbMibKey"/><evil>', "/service/list/submit/?params=dbMibKey]]><evil>"):
             xml = menu.answer(target, b"<Key>service</Key><Value>paperless</Value>")
             self.assertNotIn(b"<evil>", xml)
@@ -525,8 +620,8 @@ class ScanToPaperless(t.Base):
     def test_settings(self):
         app.save_cfg({"paperless_url": "", "paperless_token": ""})
 
-        def save(url, token=""):
-            r = self.req("POST", "/paperless", {"url": url, "token": token})
+        def save(url, token="", name=""):
+            r = self.req("POST", "/paperless", {"url": url, "token": token, "name": name})
             return r.status, json.loads(r.body).get("error", "")
         self.assertIn("token", save(self.url)[1])
         self.assertIn("refused", save(self.url, "wrongwrong")[1])
@@ -536,8 +631,10 @@ class ScanToPaperless(t.Base):
             self.assertIn("Enter an address", save(bad, TOKEN)[1], bad)
         self.assertIn("token", save(self.url, "a b\r\nX: y")[1])
         self.assertFalse(app.PAPERLESS.enabled())
-        self.assertEqual(save(self.url + "/", TOKEN), (200, ""))
-        self.assertEqual(app.paperless_settings(), (self.url, TOKEN))
+        self.assertIn("Enter a name", save(self.url, TOKEN)[1])
+        self.assertEqual(save(self.url + "/", TOKEN, "Me"), (200, ""))
+        url, (person,) = app.paperless_settings()
+        self.assertEqual((url, person.name, person.token), (self.url, "Me", TOKEN))
         self.assertEqual(save(self.url)[0], 200)                    # keeps the saved token
         # the saved token never goes to a different address, and is never shown
         self.assertIn("for this address", save("http://127.0.0.1:%d/other" % self.port)[1])

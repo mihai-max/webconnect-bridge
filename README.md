@@ -71,12 +71,15 @@ restarting the bridge loses it.
 Pages that are sideways or upside down are turned upright, without re-encoding them. The bridge reads the
 text in each direction to tell. Pages without enough readable text stay as they are.
 
-- The token is stored in `/data/config.json`, readable by its owner only. The web UI never shows it.
+- **Several people:** save one API token per person. The printer then asks who a scan is for, and that person
+  becomes the owner in Paperless. Changing the Paperless address removes everyone, because saved tokens are
+  never sent to a new address.
+- The tokens are stored in `/data/config.json`, readable by its owner only. The web UI never shows them.
 - The printer has no login, so any device that can use the proxy can also send documents to Paperless.
 - Paperless answers error 400 to addresses it was not set up for. The bridge then asks again as
   `localhost`, which a direct connection accepts. If a reverse proxy is in between, use the address
   from Paperless's own `PAPERLESS_URL`, or add yours to its `PAPERLESS_ALLOWED_HOSTS`.
-- `PAPERLESS_URL` and `PAPERLESS_TOKEN` set the same values from the environment.
+- `PAPERLESS_URL` and `PAPERLESS_TOKEN` set the address and one person from the environment.
 
 ### Sort piles with AI (optional)
 

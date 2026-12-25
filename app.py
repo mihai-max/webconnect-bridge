@@ -62,6 +62,7 @@ DEFAULTS = {
     "watch_seconds": 120,
     "paperless_url": os.environ.get("PAPERLESS_URL", ""),
     "paperless_token": os.environ.get("PAPERLESS_TOKEN", ""),
+    "paperless_people": [],
     "ai_provider": os.environ.get("AI_PROVIDER", ""),
     "ai_key": os.environ.get("AI_KEY", ""),
     "ai_model": os.environ.get("AI_MODEL", ""),
@@ -270,9 +271,30 @@ def connect(addresses, port):
 RECORDER = Recorder()
 
 
+NAMELESS = "0" * 12
+
+
+def named(url, person):
+    """Someone from an earlier version, who was saved without a name, as Paperless knows them."""
+    if person.id != NAMELESS:
+        return person
+    try:
+        return paperless.identify(url, person.token)
+    except paperless.PaperlessError:
+        return paperless.identify(url, person.token, person.name)
+
+
 def paperless_settings():
+    """Address of Paperless and the people who receive scans."""
     c = cfg()
-    return c["paperless_url"], c["paperless_token"]
+    people = [paperless.Person(p["id"], p["name"], p["token"]) for p in c["paperless_people"]]
+    if not people and c["paperless_token"]:             # from the environment or an earlier version
+        people = [paperless.Person(NAMELESS, "Default", c["paperless_token"])]
+    return c["paperless_url"], people
+
+
+def save_people(url, people):
+    save_cfg({"paperless_url": url, "paperless_token": "", "paperless_people": [p._asdict() for p in people]})
 
 
 def ai_settings():
@@ -1022,7 +1044,8 @@ class UI(BaseHTTPRequestHandler):
                 "printer": PRINTER, "progress": PROGRESS, "link": LINK, "traffic": STATS, "events": list(EVENTS),
                 "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
                 "password": bool(UI_PASSWORD),
-                "paperless": {"url": c["paperless_url"], "ready": PAPERLESS.enabled()},
+                "paperless": {"url": c["paperless_url"], "ready": PAPERLESS.enabled(),
+                              "people": [{"id": p.id, "name": p.name} for p in paperless_settings()[1]]},
                 "ai": {"provider": ai.provider, "model": ai.model, "url": ai.url, "key": bool(ai.key)}, "recording": RECORDER.status()})
         if path == "/telnet.log":
             return self._send(200, "Telnet log, times in UTC.  > sent   < received   * remark\n\n"
@@ -1082,6 +1105,8 @@ class UI(BaseHTTPRequestHandler):
             return self._json(200, {})
         if self.path == "/paperless":
             return self._save_paperless(form)
+        if self.path == "/paperless/remove":
+            return self._remove_person(form)
         if self.path == "/ai":
             return self._save_ai(form)
         if self.path == "/record":
@@ -1136,24 +1161,44 @@ class UI(BaseHTTPRequestHandler):
         return self._json(200, {})
 
     def _save_paperless(self, form):
-        url, token = (form.get(k, "").strip() if isinstance(form.get(k, ""), str) else "" for k in ("url", "token"))
-        old_url, old_token = paperless_settings()
+        """Connect Paperless, and add or update the person the token belongs to."""
+        url, token, name = (form.get(k, "").strip() if isinstance(form.get(k, ""), str) else ""
+                            for k in ("url", "token", "name"))
+        old_url, people = paperless_settings()
         if not url:
-            save_cfg({"paperless_url": "", "paperless_token": ""})
+            save_people("", [])
             note("Paperless button removed")
             return self._json(200, {})
         try:
             url = paperless.check_url(url)
-            if not token:
-                # never send the stored token to an address someone just typed in
-                if url != old_url or not old_token:
-                    raise paperless.PaperlessError("Enter the API token for this address.")
-                token = old_token
-            paperless.test(url, paperless.check_token(token))
+            if url != old_url:
+                people = []         # stored tokens never go to an address someone just typed in
+            if token:
+                paperless.test(url, paperless.check_token(token))
+                people = [named(url, p) for p in people if p.token != token]
+                people = paperless.add_person(people, paperless.identify(url, token, name))
+            elif people:
+                for p in people:
+                    try:
+                        paperless.test(url, p.token)
+                    except paperless.PaperlessError as e:
+                        raise paperless.PaperlessError("%s: %s" % (p.name, e)) from None
+            else:
+                raise paperless.PaperlessError("Enter the API token for this address.")
         except paperless.PaperlessError as e:
             return self._json(400, {"error": str(e)})
-        save_cfg({"paperless_url": url, "paperless_token": token})
-        note("Paperless connected at %s" % url)
+        if token:
+            save_people(url, people)
+            note("Paperless connected at %s for %s" % (url, ", ".join(p.name for p in people)))
+        return self._json(200, {})
+
+    def _remove_person(self, form):
+        url, people = paperless_settings()
+        left = [p for p in people if p.id != form.get("id")]
+        if len(left) == len(people):
+            return self._json(404, {"error": "This person is not in the list anymore."})
+        save_people(url if left else "", left)
+        note("%s no longer receives scans" % next(p.name for p in people if p not in left))
         return self._json(200, {})
 
 

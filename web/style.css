@@ -175,6 +175,10 @@ footer p:first-child { color: var(--ink); font-weight: 600; }
 .paperless { padding-top: 3rem; }
 .paperless h2 { margin-bottom: 0.25rem; }
 .paperless form { max-width: 29rem; }
+h3 { margin: 1.25rem 0 0.25rem; font-size: 1rem; font-weight: 600; }
+#people { max-width: 29rem; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+#people li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#people button { margin-right: -0.75rem; }
 details { max-width: 29rem; margin-top: 1.5rem; border-block: 1px solid var(--line); }
 summary { min-height: 2.75rem; padding-block: 0.625rem; font-weight: 600; cursor: pointer; }
 summary:hover { color: var(--action); }
