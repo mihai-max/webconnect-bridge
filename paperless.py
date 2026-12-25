@@ -18,16 +18,17 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
-try:
-    from pypdf import PdfReader, PdfWriter
-except ImportError:             # the question about separate pages is left out then
-    PdfReader = None
+import documents
 
 MENU_HOST = "moi.bwc.brother.com"
 UPLOAD_HOST = "bcp.bwc.brother.com"
 PREFIX = "/paperless/"
 ICON_PATH = PREFIX + "icon.jpg"
 MAX_SCAN = 500 << 20
+MAX_DOCUMENT = 600 << 20        # all runs of one document together
+ANSWER_SECONDS = 300            # without an answer on the printer, the scan is sent as it is
+SCAN_SECONDS = 1800
+WAIT_KEY = "1.3.6.1.4.1.2435.2.3.9.4.2.1.5.1.2.65.1.100.0"  # what Brother has it read while waiting
 SMALL = 1 << 20
 SYSTEM_DATE = "1.3.6.1.2.1.25.1.2.0"            # the printer's clock
 BOUNDARY = "----BRIDGEPAPERLESS"
@@ -147,22 +148,6 @@ def send_document(url, token, f, start, size, name):
          {"Content-Type": "multipart/form-data; boundary=" + mark, "Content-Length": str(len(head) + size + len(tail))})
 
 
-def split_pages(f, start, size):
-    """One PDF per page, or an empty list if there is only one page or the PDF is unreadable."""
-    f.seek(start)
-    try:
-        pages = PdfReader(io.BytesIO(f.read(size))).pages
-        out = []
-        for page in pages if len(pages) > 1 else ():
-            writer, one = PdfWriter(), io.BytesIO()
-            writer.add_page(page)
-            writer.write(one)
-            out.append(one.getvalue())
-        return out
-    except Exception:           # pypdf raises many kinds for a damaged file
-        raise ValueError("unreadable PDF") from None
-
-
 # ---------------------------------------------------------------- screens -----
 def crlf(text):
     return text.replace("\r\n", "\n").replace("\n", "\r\n").encode()
@@ -212,10 +197,61 @@ def settings_screen(params, back, pages="one"):
                   % (quoteattr(PREFIX + "settings/?pages=%s&%s" % (pages, params)), quoteattr(back), fields))
 
 
-def message_screen(title, text, action):
-    return screen('<Operations>\n<Op type="Submit" action=%s />\n</Operations>\n<IoScreen>\n<IoObject>\n'
+def message_screen(title, text, action, back=""):
+    back = '<Op type="Back" action=%s />\n' % quoteattr(back) if back else ""
+    return screen('<Operations>\n<Op type="Submit" action=%s />\n%s</Operations>\n<IoScreen>\n<IoObject>\n'
                   '<Title>%s</Title>\n<Message>%s</Message>\n</IoObject>\n</IoScreen>'
-                  % (quoteattr(action), escape(title), escape(text)))
+                  % (quoteattr(action), back, escape(title), escape(text)))
+
+
+def more_screen(key, title, can_add_backs):
+    items = [("send", "Finish and send"), ("more", "Scan more pages"), ("backs", "Scan the back sides"),
+             ("discard", "Discard the scan")]
+    return screen('<Operations>\n<Op type="Submit" action="%schoice/?job=%s" />\n</Operations>\n<IoScreen>\n<IoObject>\n'
+                  '<Title>%s</Title>\n<Selection id="choice" display="Top" imgsrc="http://%s%s" multiple="false">\n%s\n'
+                  '</Selection>\n</IoObject>\n</IoScreen>'
+                  % (PREFIX, key, escape(title), MENU_HOST, ICON_PATH,
+                     "\n".join('<Item value="%s">\n<Label>%s</Label>\n</Item>' % x for x in items
+                               if x[0] != "backs" or can_add_backs)))
+
+
+def read_screen(oid, action):
+    """Has the printer read a value and come back; Brother also uses this to make it wait."""
+    return commands("<ReadDb>\n<ReadDbProfiles>\n<ReadDbProfile>\n<Key>%s</Key>\n</ReadDbProfile>\n"
+                    "</ReadDbProfiles>\n<JobFinAckUrl>%s</JobFinAckUrl>\n</ReadDb>" % (oid, escape(action)))
+
+
+def scan_screen(key, chosen):
+    return commands(
+        "<IoScanAndUload>\n<ColorMode>%s</ColorMode>\n<Resolution>%s</Resolution>\n<DocSize>%s</DocSize>\n"
+        "<JpgQuality>%s</JpgQuality>\n<UlFileType>PDF</UlFileType>\n"
+        "<FileInfoAckUrl>%sfile/?job=%s</FileInfoAckUrl>\n<EachUloadAckUrl>%snext/?job=%s</EachUloadAckUrl>\n"
+        "<JobFinAckUrl>%sdone/?job=%s</JobFinAckUrl>\n</IoScanAndUload>\n<DisplayInfo>\n<Script>\n"
+        '<![CDATA[<?xml version="1.0" encoding="UTF-8"?>\n<UiScreen>\n<NullScreen/>\n</UiScreen>\n]]>\n'
+        "</Script>\n</DisplayInfo>" % (chosen["scanColor"], chosen["scanResolution"], chosen["scanGlassSize"],
+                                        chosen["scanJpgQuality"], PREFIX, key, PREFIX, key, PREFIX, key))
+
+
+def pages_text(n):
+    return "%d page%s" % (n, "" if n == 1 else "s")
+
+
+class Job:
+    """One document on its way from the printer to Paperless."""
+
+    def __init__(self, back, chosen, separate):
+        self.back, self.chosen, self.separate = back, chosen, separate
+        self.name = ""
+        self.lock = threading.RLock()
+        self.document = documents.Document() if documents.available() else None
+        self.whole = []             # PDFs that cannot be taken apart, sent as they are
+        self.adding = "more"        # what the next upload is: more pages or back sides
+        self.arrived = False        # something came in during this run of the scanner
+        self.remark = ""            # shown above the next question
+        self.state = "open"         # open, sending, done
+        self.result = "", ""        # title and text of the last screen
+        self.finished = threading.Event()
+        self.timer = None
 
 
 def upload_template(name):
@@ -234,15 +270,104 @@ class Menu:
     def enabled(self):
         return all(self.settings())
 
-    def new_job(self, **job):
+    def new_job(self, **options):
         with self.lock:
-            now = time.monotonic()
-            self.jobs = {k: v for k, v in self.jobs.items() if v["until"] > now}
-            if len(self.jobs) >= 20:
-                self.jobs.pop(next(iter(self.jobs)))
+            # finished ones first, then the oldest; an open one still gets sent by its timer
+            while len(self.jobs) >= 20:
+                old = next((k for k, j in self.jobs.items() if j.state == "done"), next(iter(self.jobs)))
+                del self.jobs[old]
             key = secrets.token_hex(12)
-            self.jobs[key] = {"until": now + 3600, "sent": 0, "error": "", **job}
+            self.jobs[key] = Job(**options)
             return key
+
+    def expect(self, job, seconds):
+        """If the printer falls silent for this long, send what has been scanned so far."""
+        def send():
+            with job.lock:
+                if job.timer is timer and job.state == "open" and (job.whole or job.document and job.document.count):
+                    self.note("no answer on the printer, so %s is sent as it is" % job.name)
+                    self.send(job)
+        timer = threading.Timer(seconds, send)
+        timer.daemon = True
+        with job.lock:
+            if job.timer:
+                job.timer.cancel()
+            job.timer = timer
+            timer.start()
+
+    def send(self, job):
+        with job.lock:
+            if job.state != "open":
+                return
+            job.state = "sending"
+            if job.timer:
+                job.timer.cancel()
+        threading.Thread(target=self.deliver, args=(job,), daemon=True).start()
+
+    def deliver(self, job):
+        sent = total = 0
+        try:
+            pdfs, turned = [], 0
+            if job.document and job.document.count:
+                try:
+                    pdfs, turned = job.document.build(job.separate)
+                except Exception as e:
+                    # better the scans as they came than nothing
+                    self.note("could not put %s together: %r" % (job.name, e), "error")
+                    seen = {id(b): b for part in job.document.parts for b, _ in part}
+                    pdfs = [b.data for b in seen.values()]
+            pdfs += job.whole
+            total = len(pdfs)
+            url, token = self.settings()
+            for i, pdf in enumerate(pdfs, 1):
+                name = job.name + ("-%02d" % i if total > 1 else "") + ".pdf"
+                send_document(url, token, io.BytesIO(pdf), 0, len(pdf), name)
+                sent += 1
+            text = "Sent to Paperless" + (" as %d documents." % total if total > 1 else ".")
+            if turned:
+                text += " %s turned upright." % pages_text(turned).capitalize()
+            job.result = "Completed", text
+            self.note("%s: %s" % (job.name, text))
+        except Exception as e:
+            text = str(e) if isinstance(e, PaperlessError) else "The bridge failed: %r" % (e,)
+            if sent:
+                text += " Only %d of %d documents were sent." % (sent, total)
+            job.result = "Not sent", text
+            self.note("%s not sent to Paperless: %s" % (job.name, text), "error")
+        job.document, job.whole = None, []
+        job.state = "done"
+        job.finished.set()
+
+    def question(self, key, job, title=""):
+        count = job.document.count
+        self.expect(job, ANSWER_SECONDS)
+        title = (title or job.remark or "%s scanned" % pages_text(count))
+        job.remark = ""
+        return more_screen(key, title, job.document.can_add_backs)
+
+    def choose(self, key, job, choice):
+        with job.lock:
+            if job.state != "open":
+                return read_screen(WAIT_KEY, "%swait/?job=%s&n=1" % (PREFIX, key))
+            if choice in ("more", "backs"):
+                if choice == "backs" and not job.document.can_add_backs:
+                    return self.question(key, job)
+                job.adding = choice
+                self.expect(job, ANSWER_SECONDS)
+                text = ("Turn the whole stack over, put it back in and press OK." if choice == "backs"
+                        else "Put in the next pages and press OK.")
+                return message_screen("Back sides" if choice == "backs" else "More pages", text,
+                                      "%srun/?job=%s" % (PREFIX, key), "%sagain/?job=%s" % (PREFIX, key))
+            if choice == "discard":
+                job.state = "done"
+                job.timer.cancel()
+                job.document = None
+                job.result = "Discarded", "Nothing was sent."
+                job.finished.set()
+                self.note("%s discarded on the printer" % job.name)
+            else:
+                self.send(job)
+        return read_screen(WAIT_KEY, "%swait/?job=%s&n=1" % (PREFIX, key))
 
     def answer(self, target, body):
         """XML for a request that belongs to the button, or None if it is Brother's."""
@@ -252,7 +377,7 @@ class Menu:
         params = next(iter(re.findall(r"(?:^|&)(params=dbMibKey[\w%.:~+*-]*)", url.query)), "")
         back = "/service/list/backindex/?service=onenote" + ("&" + params if params else "")
         if url.path == "/service/list/submit/" and values.get(b"service") == b"paperless":
-            return pages_screen(params, back) if PdfReader else settings_screen(params, back)
+            return pages_screen(params, back) if documents.available() else settings_screen(params, back)
         if not url.path.startswith(PREFIX):
             return None
         step = url.path[len(PREFIX):].strip("/")
@@ -266,31 +391,39 @@ class Menu:
             for key, _, options, default in CHOICES:
                 value = values.get(key.encode(), b"").decode("latin-1")
                 chosen[key] = value if value in dict(options) else default
-            separate = PdfReader is not None and parse_qs(url.query).get("pages") == ["separate"]
-            job = self.new_job(back=back, chosen=chosen, name="", separate=separate, remark="")
-            return commands("<ReadDb>\n<ReadDbProfiles>\n<ReadDbProfile>\n<Key>%s</Key>\n</ReadDbProfile>\n"
-                            "</ReadDbProfiles>\n<JobFinAckUrl>%sscan/?job=%s</JobFinAckUrl>\n</ReadDb>"
-                            % (SYSTEM_DATE, PREFIX, job))
+            separate = parse_qs(url.query).get("pages") == ["separate"]
+            job = self.new_job(back=back, chosen=chosen, separate=separate)
+            return read_screen(SYSTEM_DATE, "%sscan/?job=%s" % (PREFIX, job))
         key = parse_qs(url.query).get("job", [""])[0]
         job = self.jobs.get(key)
         if job is None:
             return message_screen("Paperless", "This scan has expired. Please start again.", back)
-        if step == "scan":
-            job["name"] = "scan-%s" % printer_time(values.get(SYSTEM_DATE.encode(), b""))
-            c = job["chosen"]
-            return commands(
-                "<IoScanAndUload>\n<ColorMode>%s</ColorMode>\n<Resolution>%s</Resolution>\n<DocSize>%s</DocSize>\n"
-                "<JpgQuality>%s</JpgQuality>\n<UlFileType>PDF</UlFileType>\n"
-                "<FileInfoAckUrl>%sfile/?job=%s</FileInfoAckUrl>\n<EachUloadAckUrl>%snext/?job=%s</EachUloadAckUrl>\n"
-                "<JobFinAckUrl>%sdone/?job=%s</JobFinAckUrl>\n</IoScanAndUload>\n<DisplayInfo>\n<Script>\n"
-                '<![CDATA[<?xml version="1.0" encoding="UTF-8"?>\n<UiScreen>\n<NullScreen/>\n</UiScreen>\n]]>\n'
-                "</Script>\n</DisplayInfo>" % (c["scanColor"], c["scanResolution"], c["scanGlassSize"],
-                                                c["scanJpgQuality"], PREFIX, key, PREFIX, key, PREFIX, key))
+        if step in ("scan", "run"):
+            with job.lock:
+                if job.state != "open":
+                    return read_screen(WAIT_KEY, "%swait/?job=%s&n=1" % (PREFIX, key))
+                if step == "scan":
+                    job.name = "scan-%s" % printer_time(values.get(SYSTEM_DATE.encode(), b""))
+                job.arrived = False
+                self.expect(job, SCAN_SECONDS)
+            return scan_screen(key, job.chosen)
+        if step == "choice":
+            return self.choose(key, job, values.get(b"choice", b"").decode("latin-1"))
+        if step == "again":
+            return self.question(key, job) if job.state == "open" else read_screen(
+                WAIT_KEY, "%swait/?job=%s&n=1" % (PREFIX, key))
+        if step == "wait":
+            if job.finished.wait(3):
+                return message_screen(*job.result, job.back)
+            n = int(next(iter(re.findall(r"(?:^|&)n=([0-9]{1,4})(?:&|$)", url.query)), "1")) + 1
+            if n > 200:
+                return message_screen("Still sending", "Look in Paperless in a few minutes.", job.back)
+            return read_screen(WAIT_KEY, "%swait/?job=%s&n=%d" % (PREFIX, key, n))
         if step == "file":
             size = re.search(rb"<FileSize>([0-9]{1,10})</FileSize>", body)
             if not size:
-                return message_screen("Paperless", "The printer did not say how large the scan is.", job["back"])
-            template = upload_template(job["name"] + ".pdf")
+                return message_screen("Paperless", "The printer did not say how large the scan is.", job.back)
+            template = upload_template(job.name + ".pdf")
             length = len(template) - len("___FILE_DATA___") + int(size.group(1))
             return commands(
                 "<IoStartUload>\n<UlFile>\n<FileId>SCAN_UPLOAD_DATA</FileId>\n<DestUrl>https://%s%supload/?job=%s</DestUrl>\n"
@@ -303,49 +436,56 @@ class Menu:
         if step == "next":
             return commands("<IoContinueUloading>\n<Continue>Upload</Continue>\n</IoContinueUloading>")
         if step == "done":
-            if job["error"]:
-                return message_screen("Not sent", job["error"], job["back"])
-            if not job["sent"]:
-                return message_screen("Not sent", "No scan arrived at the bridge.", job["back"])
-            text = "Sent to Paperless as %d documents." % job["sent"] if job["sent"] > 1 else "Sent to Paperless."
-            return message_screen("Completed", text + job["remark"], job["back"])
+            with job.lock:
+                have = job.whole or job.document and job.document.count
+                if job.state == "open" and not have:
+                    return message_screen("Not sent", "No scan arrived at the bridge.", job.back)
+                if job.state == "open" and not job.whole and job.document:
+                    return self.question(key, job, "" if job.arrived else "Nothing new was scanned")
+                self.send(job)
+            return read_screen(WAIT_KEY, "%swait/?job=%s&n=1" % (PREFIX, key))
         return message_screen("Paperless", "Unknown step.", back)
 
     def upload(self, target, f, size):
-        """Pass an uploaded scan on. The result shows on the printer in the last step."""
+        """Keep an uploaded scan until the printer says what to do with it."""
         job = self.jobs.get(parse_qs(urlsplit(target).query).get("job", [""])[0])
-        if job is None:
+        if job is None or job.state != "open":
             return False
-        try:
-            f.seek(0)
-            head = f.read(4096)
-            start = head.find(b"\r\n\r\n") + 4
-            tail = len("\r\n--%s--\r\n" % BOUNDARY)
-            if start < 4 or b'name="file"' not in head[:start] or size - start - tail <= 0:
-                raise PaperlessError("The scan arrived damaged.")
-            size -= start + tail
-            pages = []
-            if job["separate"]:
-                try:
-                    pages = split_pages(f, start, size)
-                except ValueError:
-                    # better one document than no document
-                    job["remark"] = " The pages could not be separated."
-                    self.note("could not separate the pages of %s.pdf" % job["name"], "error")
-            url, token = self.settings()
-            for i, page in enumerate(pages, 1):
-                send_document(url, token, io.BytesIO(page), 0, len(page), "%s-page-%02d.pdf" % (job["name"], i))
-                job["sent"] += 1
-            if not pages:
-                send_document(url, token, f, start, size, job["name"] + ".pdf")
-                job["sent"] += 1
-            self.note("sent %s.pdf to Paperless, %d kB%s" % (
-                job["name"], size // 1000, " as %d documents" % len(pages) if pages else ""))
-        except PaperlessError as e:
-            job["error"] = str(e)
-            if job["sent"]:
-                job["error"] += " Only the first %d pages were sent." % job["sent"]
-            self.note("scan not sent to Paperless: %s" % e, "error")
+        f.seek(0)
+        head = f.read(4096)
+        start = head.find(b"\r\n\r\n") + 4
+        size -= start + len("\r\n--%s--\r\n" % BOUNDARY)
+        if start < 4 or b'name="file"' not in head[:start] or size <= 0:
+            self.note("the scan arrived damaged", "error")
+            return True
+        f.seek(start)
+        data = f.read(size)
+        with job.lock:
+            if job.state != "open":
+                return False
+            job.arrived = True
+            if (job.document.size if job.document else 0) + sum(map(len, job.whole)) + size > MAX_DOCUMENT:
+                job.remark = "Too large, last pages not added"
+                self.note("%s is too large, the last pages were not added" % job.name, "error")
+                return True
+            try:
+                if job.document is None:
+                    raise ValueError("no PDF library")
+                batch = documents.Batch(data)
+            except ValueError as e:
+                job.whole.append(data)
+                self.note("%s will be sent as it is: %s" % (job.name, e))
+                return True
+            if job.adding != "backs":
+                job.document.add(batch)
+                return True
+            job.adding = "more"
+            try:
+                job.document.add_backs(batch)
+            except ValueError:
+                # guessing the order would shuffle the document
+                job.remark = "%d fronts but %d backs: not added" % (job.document.fronts, batch.count)
+                self.note("%s: %s" % (job.name, job.remark), "error")
         return True
 
 

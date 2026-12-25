@@ -56,7 +56,20 @@ The bridge then adds a **Paperless** button to the Web Connect menu on the print
 it go from the bridge straight to Paperless as PDF. Brother's server still provides the rest of the
 menu, so the printer needs its internet connection.
 
-The printer first asks whether to send the scan as one document or as one document per page.
+On the printer:
+
+1. Choose one document, or one document per page.
+2. After each scan, from the feeder too, choose what comes next: **Finish and send**, **Scan more
+   pages**, **Scan the back sides** or **Discard the scan**.
+3. For double-sided originals, scan the fronts, choose *Scan the back sides*, turn the whole stack over
+   and scan it again. The bridge puts the pages in order. If the number of pages differs, the back sides
+   are not added and the printer says so.
+
+If nobody answers for five minutes, the scan is sent as it is. Until then it is only kept in memory, so
+restarting the bridge loses it.
+
+Pages that are sideways or upside down are turned upright, without re-encoding them. The bridge reads the
+text in each direction to tell. Pages without enough readable text stay as they are.
 
 - The token is stored in `/data/config.json`, readable by its owner only. The web UI never shows it.
 - The printer has no login, so any device that can use the proxy can also send documents to Paperless.
@@ -122,11 +135,11 @@ docker build -t webconnect-bridge .
 ## Tests
 
 ```sh
-pip install "cryptography>=50,<51" "pypdf>=7,<8"
+pip install "cryptography>=50,<51" "pypdf>=7,<8" "pillow>=13,<14"
 python -m unittest discover tests
 ```
 
-They run against a simulated printer.
+They run against a simulated printer. The tests for upright pages need `tesseract` and are skipped without it.
 
 ## Publishing
 

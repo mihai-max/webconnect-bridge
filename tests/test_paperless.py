@@ -4,9 +4,11 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import threading
+import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -144,15 +146,27 @@ class Printer:
         return "<SerioEvent><UserInput><UserInputValues>%s</UserInputValues></UserInput></SerioEvent>" % "".join(
             "<KeyValueData><Key>%s</Key><Value>%s</Value></KeyValueData>" % kv for kv in values.items())
 
-    def scan(self, pdf, pages="one", **settings):
-        """From the menu to the last screen; returns that screen."""
+    def follow(self, xml):
+        """Read values and come back for as long as the bridge asks for it."""
+        while "<ReadDb>" in xml:
+            xml = self.menu(link(xml, "<JobFinAckUrl>(.*?)<"),
+                            "<Key>%s</Key><HexValue>07ea0c190c220000</HexValue>" % link(xml, "<Key>(.*?)<"))
+        return xml
+
+    def start(self, pages="one", **settings):
+        """From the menu to the point where the scanner starts."""
         self.menu("/start/judge/", "<x/>")
         self.question = self.menu("/service/list/submit/?" + ACCOUNT, self.values(service="paperless"))
-        form = self.menu(link(self.question, r'type="Submit" action="([^"]+)"'), self.values(pages=pages))
-        self.form = form
-        ask = self.menu(link(form, r'type="Submit" action="([^"]+)"'), self.values(**settings))
-        self.job = self.menu(link(ask, "<JobFinAckUrl>(.*?)<"),
-                             "<Key>%s</Key><HexValue>07ea0c190c220000</HexValue>" % paperless.SYSTEM_DATE)
+        self.form = self.menu(link(self.question, r'type="Submit" action="([^"]+)"'), self.values(pages=pages))
+        self.job = self.follow(self.menu(link(self.form, r'type="Submit" action="([^"]+)"'), self.values(**settings)))
+
+    def run(self, pdf):
+        """One run of the scanner; returns the screen after it."""
+        if pdf is not None:
+            self.upload(pdf)
+        return self.follow(self.menu(link(self.job, "<JobFinAckUrl>(.*?)<"), "<x/>"))
+
+    def upload(self, pdf):
         go = self.menu(link(self.job, "<FileInfoAckUrl>(.*?)<"), "<FileSize>%d</FileSize>" % len(pdf))
         body = html.unescape(re.search("<Template>(.*?)</Template>", go, re.S)[1]).encode().replace(b"___FILE_DATA___", pdf)
         self.test.assertEqual(len(body), int(link(go, "<ContentLength>(.*?)<")))
@@ -165,7 +179,21 @@ class Printer:
             up.sendall(body)
             self.test.assertIn(b"200", self.read(up)[0])
         self.menu(link(self.job, "<EachUloadAckUrl>(.*?)<"), "<x/>")
-        return self.menu(link(self.job, "<JobFinAckUrl>(.*?)<"), "<x/>")
+
+    def choose(self, screen, choice):
+        """Answer the question after a scan; "more" and "backs" go on to the next scan."""
+        self.test.assertIn('value="%s"' % choice, screen)
+        screen = self.follow(self.menu(link(screen, r'type="Submit" action="([^"]+)"'), self.values(choice=choice)))
+        if choice in ("more", "backs"):
+            self.hint = screen
+            self.job = self.follow(self.menu(link(screen, r'type="Submit" action="([^"]+)"')))
+        return screen
+
+    def scan(self, pdf, pages="one", **settings):
+        """One scan, sent right away; returns the last screen."""
+        self.start(pages, **settings)
+        end = self.run(pdf)
+        return self.choose(end, "send") if 'id="choice"' in end else end
 
 
 def link(xml, pattern):
@@ -202,6 +230,9 @@ class ScanToPaperless(t.Base):
         super().setUp()
         Brother.seen, Brother.hang_up, PaperlessServer.documents, PaperlessServer.fail = [], False, [], 0
         PaperlessServer.names = None
+        # reading text is slow and tested on its own below
+        self.turns = {}
+        mock.patch.object(app.paperless.documents, "turn_of", lambda data, i: self.turns.get(self.width(data, i), 0)).start()
         trust = ssl.create_default_context(cafile=self.ca)
         trust.check_hostname = False
         trust.verify_flags &= ~ssl.VERIFY_X509_STRICT
@@ -229,10 +260,11 @@ class ScanToPaperless(t.Base):
         self.assertIn('value="paperless"', p.menu(link(end, 'type="Submit" action="([^"]+)"')))
         self.assertTrue(Brother.seen[-1][0].endswith(ACCOUNT))
 
-    def document(self, count):
+    def document(self, count, first=200, step=1):
+        """A PDF whose pages can be told apart by their width."""
         w = PdfWriter()
         for i in range(count):
-            w.add_blank_page(200 + i, 300)
+            w.add_blank_page(first + i * step, 300)
         f = io.BytesIO()
         w.write(f)
         return f.getvalue()
@@ -242,11 +274,15 @@ class ScanToPaperless(t.Base):
         return [(name, [int(p.mediabox.width) for p in PdfReader(io.BytesIO(data)).pages])
                 for _, name, data in PaperlessServer.documents]
 
+    @staticmethod
+    def width(data, i):
+        return int(PdfReader(io.BytesIO(data)).pages[i].mediabox.width)
+
     def test_pages_as_separate_documents(self):
         p = Printer(self)
         self.assertIn("Sent to Paperless as 3 documents.", p.scan(self.document(3), pages="separate"))
         self.assertIn("One document per page", p.question)
-        self.assertEqual(self.sent(), [("scan-20261225-123400-page-0%d.pdf" % (i + 1), [200 + i]) for i in range(3)])
+        self.assertEqual(self.sent(), [("scan-20261225-123400-0%d.pdf" % (i + 1), [200 + i]) for i in range(3)])
 
     def test_pages_as_one_document(self):
         for pages in ("one", "odd<"):
@@ -254,26 +290,125 @@ class ScanToPaperless(t.Base):
             self.assertIn("Sent to Paperless.", Printer(self).scan(self.document(3), pages=pages))
             self.assertEqual(self.sent(), [("scan-20261225-123400.pdf", [200, 201, 202])])
 
-    def test_one_page_is_not_split(self):
-        pdf = self.document(1)
-        self.assertIn("Sent to Paperless.", Printer(self).scan(pdf, pages="separate"))
-        self.assertEqual([d[1:] for d in PaperlessServer.documents], [("scan-20261225-123400.pdf", pdf)])
+    def test_untouched_when_there_is_nothing_to_change(self):
+        for pages, count in (("separate", 1), ("one", 3)):
+            PaperlessServer.documents = []
+            pdf = self.document(count)
+            Printer(self).scan(pdf, pages=pages)
+            self.assertEqual([d[1:] for d in PaperlessServer.documents], [("scan-20261225-123400.pdf", pdf)])
+
+    def test_nothing_is_sent_before_the_answer(self):
+        p = Printer(self)
+        p.start()
+        end = p.run(self.document(2))
+        self.assertIn("2 pages scanned", end)
+        self.assertEqual(PaperlessServer.documents, [])
+        self.assertIn("Sent to Paperless.", p.choose(end, "send"))
+        self.assertEqual(len(PaperlessServer.documents), 1)
+
+    def test_more_pages_and_back_sides(self):
+        p = Printer(self)
+        p.start()
+        end = p.choose(p.run(self.document(3)), "backs")                # fronts 200, 201, 202
+        self.assertIn("Turn the whole stack over", p.hint)
+        end = p.run(self.document(3, 303, -1))                          # backs come out last first
+        self.assertIn("6 pages scanned", end)
+        self.assertNotIn('value="backs"', end)
+        p.choose(end, "more")
+        end = p.run(self.document(1, 400))
+        self.assertIn("7 pages scanned", end)
+        self.assertIn('value="backs"', end)                             # possible for the new pages
+        p.choose(end, "send")
+        self.assertEqual(self.sent(), [("scan-20261225-123400.pdf", [200, 301, 201, 302, 202, 303, 400])])
+
+    def test_back_sides_that_do_not_match_are_not_mixed_in(self):
+        p = Printer(self)
+        p.start()
+        p.choose(p.run(self.document(3)), "backs")
+        end = p.run(self.document(2, 300))
+        self.assertIn("3 fronts but 2 backs: not added", end)
+        p.choose(end, "backs")                                          # try again
+        p.choose(p.run(self.document(3, 303, -1)), "send")
+        self.assertEqual(self.sent()[0][1], [200, 301, 201, 302, 202, 303])
+
+    def test_discard(self):
+        p = Printer(self)
+        p.start()
+        self.assertIn("Nothing was sent.", p.choose(p.run(self.document(1)), "discard"))
+        t.time.sleep(0.3)
+        self.assertEqual(PaperlessServer.documents, [])
+
+    def test_changing_ones_mind(self):
+        p = Printer(self)
+        p.start()
+        end = p.run(self.document(1))
+        hint = p.menu(link(end, r'type="Submit" action="([^"]+)"'), p.values(choice="more"))
+        end = p.menu(link(hint, r'type="Back" action="([^"]+)"'))
+        self.assertIn("1 page scanned", end)
+        p.choose(end, "more")
+        end = p.run(None)                                               # nothing in the feeder
+        self.assertIn("Nothing new was scanned", end)
+        p.choose(end, "send")
+        self.assertEqual(self.sent()[0][1], [200])
+
+    def test_nothing_scanned_at_all(self):
+        p = Printer(self)
+        p.start()
+        self.assertIn("No scan arrived", p.run(None))
+
+    def test_scan_is_sent_when_nobody_answers(self):
+        mock.patch.object(paperless, "ANSWER_SECONDS", 0.3).start()
+        p = Printer(self)
+        p.start()
+        end = p.run(self.document(2))
+        self.assertTrue(t.wait_for(lambda: PaperlessServer.documents, 5))
+        self.assertIn("Sent to Paperless.", p.choose(end, "send"))       # a late answer does no harm
+        self.assertEqual(len(PaperlessServer.documents), 1)
+
+    def test_pages_are_turned_upright(self):
+        self.turns = {201: 180, 202: 90}
+        end = Printer(self).scan(self.document(3))
+        self.assertIn("2 pages turned upright.", end)
+        pages = PdfReader(io.BytesIO(PaperlessServer.documents[0][2])).pages
+        self.assertEqual([p.rotation for p in pages], [0, 180, 90])
+        PaperlessServer.documents = []
+        Printer(self).scan(self.document(3), pages="separate")
+        self.assertEqual([PdfReader(io.BytesIO(d[2])).pages[0].rotation for d in PaperlessServer.documents], [0, 180, 90])
 
     def test_unreadable_pdf_is_sent_whole(self):
-        self.assertIn("could not be separated", Printer(self).scan(b"%PDF-1.3 broken", pages="separate"))
+        self.assertIn("Sent to Paperless.", Printer(self).scan(b"%PDF-1.3 broken", pages="separate"))
         self.assertEqual([d[2] for d in PaperlessServer.documents], [b"%PDF-1.3 broken"])
+
+    def test_scans_survive_a_failure_to_put_them_together(self):
+        a, b = self.document(1), self.document(1, 300)
+        mock.patch.object(paperless.documents.Document, "build", side_effect=RuntimeError("odd")).start()
+        p = Printer(self)
+        p.start()
+        p.choose(p.run(a), "more")
+        p.choose(p.run(b), "send")
+        self.assertEqual([d[2] for d in PaperlessServer.documents], [a, b])
+
+    def test_document_has_a_size_limit(self):
+        mock.patch.object(paperless, "MAX_DOCUMENT", len(self.document(1)) + 10).start()
+        p = Printer(self)
+        p.start()
+        p.choose(p.run(self.document(1)), "more")
+        end = p.run(self.document(1, 300))
+        self.assertIn("Too large", end)
+        p.choose(end, "send")
+        self.assertEqual(self.sent()[0][1], [200])
 
     def test_failure_halfway_says_how_much_arrived(self):
         real = paperless.send_document
 
         def send(url, token, f, start, size, name):
-            if name.endswith("page-03.pdf"):
+            if name.endswith("-03.pdf"):
                 raise paperless.PaperlessError("Paperless does not answer.")
             real(url, token, f, start, size, name)
         mock.patch.object(paperless, "send_document", send).start()
         end = Printer(self).scan(self.document(4), pages="separate")
         self.assertIn("Not sent", end)
-        self.assertIn("Only the first 2 pages were sent.", end)
+        self.assertIn("Only 2 of 4 documents were sent.", end)
 
     def test_back_from_the_settings_returns_to_the_question(self):
         p = Printer(self)
@@ -282,9 +417,12 @@ class ScanToPaperless(t.Base):
         self.assertIn('value="dropbox"', p.menu(link(p.question, r'type="Back" action="([^"]+)"')))
 
     def test_no_question_without_the_pdf_library(self):
-        mock.patch.object(paperless, "PdfReader", None).start()
+        mock.patch.object(paperless.documents, "available", lambda: False).start()
         p = Printer(self)
         self.assertIn("Scan Type", p.menu("/service/list/submit/?" + ACCOUNT, p.values(service="paperless")))
+        job = app.PAPERLESS.new_job(back="/", chosen={k: d for k, _, _, d in paperless.CHOICES}, separate=False)
+        p.job = p.follow(p.menu("/paperless/scan/?job=" + job, "<x/>"))
+        self.assertIn("Sent to Paperless.", p.run(b"%PDF-1.3 x"))
 
     def test_menu_and_other_services(self):
         p = Printer(self)
@@ -403,3 +541,28 @@ class ScanToPaperless(t.Base):
             self.assertNotIn(TOKEN.encode(), self.req("GET", path).body)
         self.assertEqual(save(""), (200, ""))
         self.assertFalse(app.PAPERLESS.enabled())
+
+
+@unittest.skipUnless(shutil.which("tesseract"), "tesseract is not installed")
+class Upright(unittest.TestCase):
+    """Real text recognition on drawn pages."""
+
+    def page(self, lines, turn):
+        from PIL import Image, ImageDraw, ImageFont
+        image = Image.new("L", (1240, 1754), 255)
+        font = ImageFont.load_default(34)
+        for i, line in enumerate(lines):
+            ImageDraw.Draw(image).text((120, 150 + i * 60), line, fill=20, font=font)
+        f = io.BytesIO()
+        image.rotate(-turn, expand=True).save(f, "PDF", resolution=150)
+        return f.getvalue()
+
+    def test_every_direction(self):
+        text = ["Invoice number 4711", "Dear customer, thank you for your order.",
+                "Please transfer the amount within thirty days.", "Kind regards from your garden center"] * 3
+        for turn in (0, 90, 180, 270):
+            self.assertEqual((turn + paperless.documents.turn_of(self.page(text, turn), 0)) % 360, 0, turn)
+
+    def test_unclear_pages_are_left_alone(self):
+        for lines in ([], ["OK"], ["4711 0815 1234", "99,50"]):
+            self.assertEqual(paperless.documents.turn_of(self.page(lines, 180), 0), 0, lines)

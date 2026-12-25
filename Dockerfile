@@ -5,10 +5,15 @@ ENV PYTHONUNBUFFERED=1 \
     PROXY_PORT=8080 \
     UI_PORT=8088
 
-RUN pip install --no-cache-dir "cryptography>=50,<51" "pypdf>=7,<8"
+# tesseract tells which way up a scanned page is
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tesseract-ocr \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir "cryptography>=50,<51" "pypdf>=7,<8" "pillow>=13,<14"
 
 WORKDIR /app
-COPY app.py paperless.py recording.py LICENSE COMMERCIAL.md /app/
+COPY app.py documents.py paperless.py recording.py LICENSE COMMERCIAL.md /app/
 COPY web /app/web
 
 VOLUME ["/data"]
