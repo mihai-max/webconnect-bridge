@@ -599,6 +599,13 @@ class ScanToPaperless(t.Base):
         with mock.patch.object(PaperlessServer, "message", b'{"document": ["File type not supported"]}'):
             self.assertIn("error 400: File type not supported", Printer(self).scan(b"%PDF-1.3 x"))
 
+    def test_internal_error_is_shown_and_logged(self):
+        mock.patch.object(app.PAPERLESS, "answer", side_effect=AttributeError("odd")).start()
+        p = Printer(self)
+        self.assertIn("Bridge error", p.menu("/service/list/submit/?" + ACCOUNT, p.values(service="paperless")))
+        self.assertIn("internal error at /service/list/submit/: AttributeError", app.EVENTS[-1]["text"])
+        self.assertIn('value="dropbox"', p.menu("/start/judge/", "<x/>"))       # the connection lives on
+
     def test_upload_needs_a_running_job(self):
         with Printer(self).connect(paperless.UPLOAD_HOST) as up:
             up.sendall(b"POST /paperless/upload/?job=nope HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc")

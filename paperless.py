@@ -749,7 +749,13 @@ def serve_menu(client, dial, menu, count_up, count_down):
             body = reader.body(headers, False)
             if target.startswith((PREFIX, "/service/list/submit/")):
                 kept = b"".join(limited(reader.body(headers, False, raw=False)))
-                xml = menu.answer(target, kept)
+                try:
+                    xml = menu.answer(target, kept)
+                except Exception as e:
+                    # a dropped connection would only show as "03" on the printer
+                    menu.note("internal error at %s: %r" % (urlsplit(target).path, e), "error")
+                    xml = message_screen("Bridge error", "Look at Activity in the web page of the bridge.",
+                                         "/service/list/backindex/?service=onenote")
                 if xml is not None:
                     reply(client, count_down, xml)
                     continue

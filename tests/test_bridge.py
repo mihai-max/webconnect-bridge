@@ -128,6 +128,7 @@ class Base(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(app, "SESSIONS", app.Sessions()).start()
         mock.patch.object(app, "RECORDER", app.Recorder()).start()
+        mock.patch.object(app, "PRINTER_BUSY", app.Busy()).start()
         app.write_private(app.CFG_PATH, b"{}")
         app.save_cfg({"printer_ip": "", "watch_seconds": 120})
         app.PRINTER.update(ip="", state="unset", message="", checked_at=None)
@@ -259,7 +260,7 @@ class Printer(Base):
         self.assertEqual(percents, sorted(percents))
         self.assertTrue(0 < percents[0] and percents[-1] <= 100)
         self.assertEqual(list(dict.fromkeys(s for _, s in seen)),
-                         ["Connecting to the printer", "Reading the printer's memory",
+                         ["Waiting for the printer to finish its work", "Connecting to the printer", "Reading the printer's memory",
                           "Writing the certificate", "Verifying the certificate"])
         self.assertEqual(json.loads(self.req("GET", "/status.json").body)["progress"]["percent"], percents[-1])
 
@@ -278,6 +279,40 @@ class Printer(Base):
         p, before, _ = self.check_once(max_dump=0x800)
         self.assertIn("could not be read", app.PRINTER["message"])
         self.assertEqual(bytes(p.mem), before)
+
+    def test_memory_is_left_alone_while_the_printer_works(self):
+        a = FakePrinter("127.0.0.2", 0)
+        mock.patch.object(app, "TELNET_PORT", a.srv.getsockname()[1]).start()
+        mock.patch.object(app.Busy, "QUIET", 0.3).start()
+        app.save_cfg({"printer_ip": "127.0.0.2"})
+        with app.PRINTER_BUSY:
+            check = threading.Thread(target=app.check_printer, args=(self.ca,))
+            check.start()
+            time.sleep(0.8)
+            self.assertEqual(a.connections, 0)
+        check.join(20)
+        self.assertEqual((a.connections, app.PRINTER["state"]), (1, "patched"))
+
+        # work that starts in the middle of a check ends the check
+        app.PRINTER_BUSY.last = -99
+        dump = app.Console.dump
+
+        def interrupted(con, addr, size):
+            app.PRINTER_BUSY.open = 1
+            return dump(con, addr, size)
+        mock.patch.object(app.Console, "dump", interrupted).start()
+        mock.patch.dict(app.DEFAULTS, store_hi=LO + 0x10000).start()
+        app.WAKE.clear()
+        app.check_printer(self.ca)
+        self.assertTrue(app.WAKE.is_set())                      # and it is made up for later
+        self.assertEqual(app.PRINTER["state"], "patched")
+
+        # a connection that is never closed does not stop the checks for ever
+        mock.patch.object(app.Busy, "PATIENCE", 0.1).start()
+        before = a.connections
+        mock.patch.object(app.Console, "dump", dump).start()
+        app.check_printer(self.ca)
+        self.assertEqual(a.connections, before + 1)
 
     def test_unreachable_printer_is_reported(self):
         app.save_cfg({"printer_ip": "127.0.0.4"})
@@ -586,12 +621,14 @@ class Proxy(Base):
             return c.wrap_socket(s, server_hostname=host)
         app.RECORDER.start()
         with client("ALL:@SECLEVEL=0") as t:
+            self.assertTrue(wait_for(lambda: app.PRINTER_BUSY.open == 1))
             t.sendall(b"hello")
             self.assertEqual(t.recv(100), b"HTTP/1.1 200 OK\r\n\r\necho:hello")
             self.assertEqual(t.recv(100), b"")          # closed promptly, not leaked
         summary = "moi.bwc.brother.com: 5 B sent, 29 B received, first answer HTTP 200"
         self.assertTrue(wait_for(lambda: summary in [e["text"] for e in app.EVENTS]), app.EVENTS[-3:])
         self.assertTrue(app.LINK["ok"])
+        self.assertTrue(wait_for(lambda: app.PRINTER_BUSY.open == 0))
         kept, = app.RECORDER.snapshot()
         app.RECORDER.stop()
         self.assertEqual((kept["url"], kept["bytes_up"]), ("https://moi.bwc.brother.com", b"hello"))

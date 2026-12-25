@@ -16,6 +16,7 @@ What it does
 
 No crypto is done "by hand": TLS is Python's ssl, the CA/leaf is `cryptography`.
 """
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -394,12 +395,45 @@ def relay(client, up, tally, first=b""):
                 pass
 
 
+class Busy:
+    """Whether the printer is using Web Connect. Its memory is left alone during that time."""
+    QUIET = 20                  # seconds without a connection before it counts as idle
+    PATIENCE = 900              # a connection left open does not stop the checks for ever
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.open = 0
+        self.last = -self.QUIET - 1.0
+
+    def __enter__(self):
+        with self.lock:
+            self.open += 1
+
+    def __exit__(self, *exc):
+        with self.lock:
+            self.open -= 1
+            self.last = time.monotonic()
+
+    def __bool__(self):
+        return self.open > 0 or time.monotonic() - self.last < self.QUIET
+
+    def wait(self):
+        end = time.monotonic() + self.PATIENCE
+        while self and time.monotonic() < end:
+            time.sleep(0.5)
+        return not self
+
+
+PRINTER_BUSY = Busy()
+
+
 class NoUpstream(Exception):
     """The server the printer asked for cannot be reached; already logged."""
 
 
 def handle(conn, ctx):
     socks = [conn]
+    busy = contextlib.ExitStack()
     try:
         conn.settimeout(30)
         head = read_head(conn)
@@ -474,6 +508,7 @@ def handle(conn, ctx):
             return up
 
         on = PAPERLESS.enabled()
+        busy.enter_context(PRINTER_BUSY)
         try:
             if on and host == paperless.MENU_HOST:
                 paperless.serve_menu(client, dial, PAPERLESS, tally.up, tally.down)
@@ -499,6 +534,7 @@ def handle(conn, ctx):
         STATS["errors"] += 1
         note("connection error: %r" % (e,), "error")
     finally:
+        busy.close()
         for s in reversed(socks):
             try:
                 socket.socket.shutdown(s, socket.SHUT_RDWR)
@@ -732,16 +768,17 @@ def short_name(subject):
 
 
 class Superseded(Exception):
-    """The printer address changed while the old one was being checked."""
+    """The printer address changed, or the printer started to work, during a check."""
 
 
-def read_store(con, c, ip):
+def read_store(con, c, ip, polite):
     """The memory range that holds the store, and how many bytes could not be read."""
     blob, missing = b"", 0
     a, hi = c["store_lo"], c["store_hi"]
 
     def read(addr, n):
-        if cfg()["printer_ip"] != ip:           # never checked once writing has begun
+        # never checked once writing has begun
+        if cfg()["printer_ip"] != ip or polite and PRINTER_BUSY:
             raise Superseded
         d = con.dump(addr, n)
         return d if len(d) == n else None
@@ -780,17 +817,17 @@ def report_scan(names, missing):
             note(line)
 
 
-def patch_printer(c, ca_pem_path):
+def patch_printer(c, ca_pem_path, polite=False):
     ip = c["printer_ip"]
     with open(ca_pem_path, "rb") as f:
         ca = f.read().strip()
     con = Console(ip, c["telnet_password"], c["debug_code"])
     try:
-        blob, missing = read_store(con, c, ip)
+        blob, missing = read_store(con, c, ip, polite)
         state, off, L, name, names = find_slot(blob, c["slot_name"], ca)
-        report_scan(names, missing)
         if state == "patched":
             return True, "The bridge certificate is installed."
+        report_scan(names, missing)
         if state == "small":
             return False, "None of the printer's certificates is long enough to hold the bridge certificate."
         if state == "none" and missing:
@@ -826,9 +863,15 @@ def check_printer(ca_pem_path):
     if ip != PRINTER["ip"] or PRINTER["state"] == "unset":
         PRINTER.update(ip=ip, state="checking", message="", checked_at=None)
     before = PRINTER["state"], PRINTER["message"]
+    # A printer that is connected has the certificate, so the check can wait.
+    progress(1, "Waiting for the printer to finish its work")
+    polite = PRINTER_BUSY.wait()
+    if cfg()["printer_ip"] != ip:
+        WAKE.set()
+        return
     progress(2, "Connecting to the printer")
     try:
-        ok, msg = patch_printer(c, ca_pem_path)
+        ok, msg = patch_printer(c, ca_pem_path, polite)
     except Superseded:
         WAKE.set()
         return
@@ -1202,7 +1245,21 @@ class UI(BaseHTTPRequestHandler):
         return self._json(200, {})
 
 
+def version():
+    """Short code for the program files, to tell which version runs and spot mixed ones."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    digest = hashlib.sha256()
+    for folder, ext in ((here, ".py"), (WEB, "")):
+        for name in sorted(os.listdir(folder)):
+            path = os.path.join(folder, name)
+            if name.endswith(ext) and os.path.isfile(path):
+                with open(path, "rb") as f:
+                    digest.update(name.encode() + b"\0" + f.read())
+    return digest.hexdigest()[:8]
+
+
 def main():
+    note("webconnect-bridge, version code %s" % version())
     c = cfg()
     ca_pem, leaf_p, leaf_key = ensure_certs(c)
     threading.Thread(target=proxy_loop, args=(c, leaf_p, leaf_key), daemon=True).start()
