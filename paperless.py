@@ -5,6 +5,7 @@ adds a button to that menu and answers everything behind it here, so those scans
 Paperless-ngx and never to Brother.  All other traffic passes through unchanged.
 """
 import http.client
+import io
 import json
 import re
 import secrets
@@ -16,6 +17,11 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape, quoteattr
+
+try:
+    from pypdf import PdfReader, PdfWriter
+except ImportError:             # the question about separate pages is left out then
+    PdfReader = None
 
 MENU_HOST = "moi.bwc.brother.com"
 UPLOAD_HOST = "bcp.bwc.brother.com"
@@ -141,6 +147,22 @@ def send_document(url, token, f, start, size, name):
          {"Content-Type": "multipart/form-data; boundary=" + mark, "Content-Length": str(len(head) + size + len(tail))})
 
 
+def split_pages(f, start, size):
+    """One PDF per page, or an empty list if there is only one page or the PDF is unreadable."""
+    f.seek(start)
+    try:
+        pages = PdfReader(io.BytesIO(f.read(size))).pages
+        out = []
+        for page in pages if len(pages) > 1 else ():
+            writer, one = PdfWriter(), io.BytesIO()
+            writer.add_page(page)
+            writer.write(one)
+            out.append(one.getvalue())
+        return out
+    except Exception:           # pypdf raises many kinds for a damaged file
+        raise ValueError("unreadable PDF") from None
+
+
 # ---------------------------------------------------------------- screens -----
 def crlf(text):
     return text.replace("\r\n", "\n").replace("\n", "\r\n").encode()
@@ -169,7 +191,17 @@ CHOICES = (
 )
 
 
-def settings_screen(params, back):
+def pages_screen(params, back):
+    items = "\n".join('<Item value="%s">\n<Label>%s</Label>\n</Item>' % x for x in (
+        ("one", "One document"), ("separate", "One document per page")))
+    return screen('<Operations>\n<Op type="Submit" action=%s />\n<Op type="Back" action=%s />\n</Operations>\n'
+                  '<IoScreen>\n<IoObject>\n<Title>Separate the pages?</Title>\n'
+                  '<Selection id="pages" display="Top" imgsrc="http://%s%s" multiple="false">\n%s\n</Selection>\n'
+                  '</IoObject>\n</IoScreen>'
+                  % (quoteattr(PREFIX + "pages/?" + params), quoteattr(back), MENU_HOST, ICON_PATH, items))
+
+
+def settings_screen(params, back, pages="one"):
     fields = "\n".join(
         '<IoObject>\n<Title>%s</Title>\n<Selection id="%s" multiple="false">\n%s\n</Selection>\n</IoObject>' % (
             title, key, "\n".join('<Item selected="%s" value="%s">\n<Label>%s</Label>\n</Item>' % (
@@ -177,7 +209,7 @@ def settings_screen(params, back):
         for key, title, options, default in CHOICES)
     return screen('<Title>Scan to Paperless</Title>\n<Operations>\n<Op type="Submit" action=%s></Op>\n'
                   '<Op type="Back" action=%s></Op>\n</Operations>\n<IoScreen>\n%s\n</IoScreen>'
-                  % (quoteattr(PREFIX + "settings/?" + params), quoteattr(back), fields))
+                  % (quoteattr(PREFIX + "settings/?pages=%s&%s" % (pages, params)), quoteattr(back), fields))
 
 
 def message_screen(title, text, action):
@@ -220,16 +252,22 @@ class Menu:
         params = next(iter(re.findall(r"(?:^|&)(params=dbMibKey[\w%.:~+*-]*)", url.query)), "")
         back = "/service/list/backindex/?service=onenote" + ("&" + params if params else "")
         if url.path == "/service/list/submit/" and values.get(b"service") == b"paperless":
-            return settings_screen(params, back)
+            return pages_screen(params, back) if PdfReader else settings_screen(params, back)
         if not url.path.startswith(PREFIX):
             return None
         step = url.path[len(PREFIX):].strip("/")
+        if step == "ask":
+            return pages_screen(params, back)
+        if step == "pages":
+            pages = "separate" if values.get(b"pages") == b"separate" else "one"
+            return settings_screen(params, PREFIX + "ask/?" + params, pages)
         if step == "settings":
             chosen = {}
             for key, _, options, default in CHOICES:
                 value = values.get(key.encode(), b"").decode("latin-1")
                 chosen[key] = value if value in dict(options) else default
-            job = self.new_job(back=back, chosen=chosen, name="")
+            separate = PdfReader is not None and parse_qs(url.query).get("pages") == ["separate"]
+            job = self.new_job(back=back, chosen=chosen, name="", separate=separate, remark="")
             return commands("<ReadDb>\n<ReadDbProfiles>\n<ReadDbProfile>\n<Key>%s</Key>\n</ReadDbProfile>\n"
                             "</ReadDbProfiles>\n<JobFinAckUrl>%sscan/?job=%s</JobFinAckUrl>\n</ReadDb>"
                             % (SYSTEM_DATE, PREFIX, job))
@@ -269,7 +307,8 @@ class Menu:
                 return message_screen("Not sent", job["error"], job["back"])
             if not job["sent"]:
                 return message_screen("Not sent", "No scan arrived at the bridge.", job["back"])
-            return message_screen("Completed", "Sent to Paperless.", job["back"])
+            text = "Sent to Paperless as %d documents." % job["sent"] if job["sent"] > 1 else "Sent to Paperless."
+            return message_screen("Completed", text + job["remark"], job["back"])
         return message_screen("Paperless", "Unknown step.", back)
 
     def upload(self, target, f, size):
@@ -284,12 +323,28 @@ class Menu:
             tail = len("\r\n--%s--\r\n" % BOUNDARY)
             if start < 4 or b'name="file"' not in head[:start] or size - start - tail <= 0:
                 raise PaperlessError("The scan arrived damaged.")
+            size -= start + tail
+            pages = []
+            if job["separate"]:
+                try:
+                    pages = split_pages(f, start, size)
+                except ValueError:
+                    # better one document than no document
+                    job["remark"] = " The pages could not be separated."
+                    self.note("could not separate the pages of %s.pdf" % job["name"], "error")
             url, token = self.settings()
-            send_document(url, token, f, start, size - start - tail, job["name"] + ".pdf")
-            job["sent"] += 1
-            self.note("sent %s.pdf to Paperless, %d kB" % (job["name"], (size - start - tail) // 1000))
+            for i, page in enumerate(pages, 1):
+                send_document(url, token, io.BytesIO(page), 0, len(page), "%s-page-%02d.pdf" % (job["name"], i))
+                job["sent"] += 1
+            if not pages:
+                send_document(url, token, f, start, size, job["name"] + ".pdf")
+                job["sent"] += 1
+            self.note("sent %s.pdf to Paperless, %d kB%s" % (
+                job["name"], size // 1000, " as %d documents" % len(pages) if pages else ""))
         except PaperlessError as e:
             job["error"] = str(e)
+            if job["sent"]:
+                job["error"] += " Only the first %d pages were sent." % job["sent"]
             self.note("scan not sent to Paperless: %s" % e, "error")
         return True
 

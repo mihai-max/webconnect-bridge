@@ -56,6 +56,8 @@ The bridge then adds a **Paperless** button to the Web Connect menu on the print
 it go from the bridge straight to Paperless as PDF. Brother's server still provides the rest of the
 menu, so the printer needs its internet connection.
 
+The printer first asks whether to send the scan as one document or as one document per page.
+
 - The token is stored in `/data/config.json`, readable by its owner only. The web UI never shows it.
 - The printer has no login, so any device that can use the proxy can also send documents to Paperless.
 - Paperless answers error 400 to addresses it was not set up for. The bridge then asks again as
@@ -120,7 +122,7 @@ docker build -t webconnect-bridge .
 ## Tests
 
 ```sh
-pip install "cryptography>=50,<51"
+pip install "cryptography>=50,<51" "pypdf>=7,<8"
 python -m unittest discover tests
 ```
 

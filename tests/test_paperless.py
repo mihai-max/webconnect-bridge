@@ -1,5 +1,6 @@
 """The whole Paperless path: printer, bridge, and stand-ins for Brother and Paperless."""
 import html
+import io
 import json
 import os
 import re
@@ -8,6 +9,8 @@ import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
+
+from pypdf import PdfReader, PdfWriter
 
 import test_bridge as t
 
@@ -141,10 +144,11 @@ class Printer:
         return "<SerioEvent><UserInput><UserInputValues>%s</UserInputValues></UserInput></SerioEvent>" % "".join(
             "<KeyValueData><Key>%s</Key><Value>%s</Value></KeyValueData>" % kv for kv in values.items())
 
-    def scan(self, pdf, **settings):
+    def scan(self, pdf, pages="one", **settings):
         """From the menu to the last screen; returns that screen."""
         self.menu("/start/judge/", "<x/>")
-        form = self.menu("/service/list/submit/?" + ACCOUNT, self.values(service="paperless"))
+        self.question = self.menu("/service/list/submit/?" + ACCOUNT, self.values(service="paperless"))
+        form = self.menu(link(self.question, r'type="Submit" action="([^"]+)"'), self.values(pages=pages))
         self.form = form
         ask = self.menu(link(form, r'type="Submit" action="([^"]+)"'), self.values(**settings))
         self.job = self.menu(link(ask, "<JobFinAckUrl>(.*?)<"),
@@ -224,6 +228,63 @@ class ScanToPaperless(t.Base):
         # OK on the last screen leads back to Brother's menu, with the button still in it
         self.assertIn('value="paperless"', p.menu(link(end, 'type="Submit" action="([^"]+)"')))
         self.assertTrue(Brother.seen[-1][0].endswith(ACCOUNT))
+
+    def document(self, count):
+        w = PdfWriter()
+        for i in range(count):
+            w.add_blank_page(200 + i, 300)
+        f = io.BytesIO()
+        w.write(f)
+        return f.getvalue()
+
+    def sent(self):
+        """Names of the documents that arrived, with the widths of their pages."""
+        return [(name, [int(p.mediabox.width) for p in PdfReader(io.BytesIO(data)).pages])
+                for _, name, data in PaperlessServer.documents]
+
+    def test_pages_as_separate_documents(self):
+        p = Printer(self)
+        self.assertIn("Sent to Paperless as 3 documents.", p.scan(self.document(3), pages="separate"))
+        self.assertIn("One document per page", p.question)
+        self.assertEqual(self.sent(), [("scan-20261225-123400-page-0%d.pdf" % (i + 1), [200 + i]) for i in range(3)])
+
+    def test_pages_as_one_document(self):
+        for pages in ("one", "odd<"):
+            PaperlessServer.documents = []
+            self.assertIn("Sent to Paperless.", Printer(self).scan(self.document(3), pages=pages))
+            self.assertEqual(self.sent(), [("scan-20261225-123400.pdf", [200, 201, 202])])
+
+    def test_one_page_is_not_split(self):
+        pdf = self.document(1)
+        self.assertIn("Sent to Paperless.", Printer(self).scan(pdf, pages="separate"))
+        self.assertEqual([d[1:] for d in PaperlessServer.documents], [("scan-20261225-123400.pdf", pdf)])
+
+    def test_unreadable_pdf_is_sent_whole(self):
+        self.assertIn("could not be separated", Printer(self).scan(b"%PDF-1.3 broken", pages="separate"))
+        self.assertEqual([d[2] for d in PaperlessServer.documents], [b"%PDF-1.3 broken"])
+
+    def test_failure_halfway_says_how_much_arrived(self):
+        real = paperless.send_document
+
+        def send(url, token, f, start, size, name):
+            if name.endswith("page-03.pdf"):
+                raise paperless.PaperlessError("Paperless does not answer.")
+            real(url, token, f, start, size, name)
+        mock.patch.object(paperless, "send_document", send).start()
+        end = Printer(self).scan(self.document(4), pages="separate")
+        self.assertIn("Not sent", end)
+        self.assertIn("Only the first 2 pages were sent.", end)
+
+    def test_back_from_the_settings_returns_to_the_question(self):
+        p = Printer(self)
+        p.scan(self.document(1))
+        self.assertEqual(p.menu(link(p.form, r'type="Back" action="([^"]+)"')), p.question)
+        self.assertIn('value="dropbox"', p.menu(link(p.question, r'type="Back" action="([^"]+)"')))
+
+    def test_no_question_without_the_pdf_library(self):
+        mock.patch.object(paperless, "PdfReader", None).start()
+        p = Printer(self)
+        self.assertIn("Scan Type", p.menu("/service/list/submit/?" + ACCOUNT, p.values(service="paperless")))
 
     def test_menu_and_other_services(self):
         p = Printer(self)

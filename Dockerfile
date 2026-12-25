@@ -5,7 +5,7 @@ ENV PYTHONUNBUFFERED=1 \
     PROXY_PORT=8080 \
     UI_PORT=8088
 
-RUN pip install --no-cache-dir "cryptography>=50,<51"
+RUN pip install --no-cache-dir "cryptography>=50,<51" "pypdf>=7,<8"
 
 WORKDIR /app
 COPY app.py paperless.py recording.py LICENSE COMMERCIAL.md /app/
