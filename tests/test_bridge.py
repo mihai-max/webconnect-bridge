@@ -128,6 +128,7 @@ class Base(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(app, "SESSIONS", app.Sessions()).start()
         mock.patch.object(app, "RECORDER", app.Recorder()).start()
+        app.write_private(app.CFG_PATH, b"{}")
         app.save_cfg({"printer_ip": "", "watch_seconds": 120})
         app.PRINTER.update(ip="", state="unset", message="", checked_at=None)
 

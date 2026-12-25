@@ -49,30 +49,58 @@ def check_token(token):
     return token
 
 
-def call(url, token, method, path, body=None, headers=None, timeout=60):
-    """One request to Paperless. Redirects are not followed: the token must not wander."""
+def request(url, token, method, path, body, headers, timeout, host=None):
+    """One request; returns status and text. body() makes the body, so it can be sent again."""
     u = urlsplit(url)
     kind = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     con = kind(u.hostname, u.port, timeout=timeout)
     try:
-        con.request(method, u.path.rstrip("/") + path, body,
-                    {"Authorization": "Token " + token, "Accept": "application/json", **(headers or {})})
+        con.request(method, u.path.rstrip("/") + path, body and body(),
+                    {"Authorization": "Token " + token, "Accept": "application/json",
+                     **({"Host": host} if host else {}), **headers})
         r = con.getresponse()
-        text = r.read(64 << 10).decode("utf-8", "replace")
+        return r.status, r.read(64 << 10).decode("utf-8", "replace")
     except ssl.SSLCertVerificationError:
         raise PaperlessError("The certificate of Paperless is not trusted. Use its http address.") from None
     except (OSError, http.client.HTTPException):
         raise PaperlessError("Paperless does not answer. Check its address.") from None
     finally:
         con.close()
-    if r.status in (401, 403):
+
+
+def reason(text):
+    """The explanation in a JSON error answer, as one short line."""
+    try:
+        found = json.loads(text)
+    except ValueError:
+        return ""
+    while isinstance(found, (dict, list)) and found:
+        found = next(iter(found.values())) if isinstance(found, dict) else found[0]
+    return " ".join(str(found).split())[:150] if found else ""
+
+
+def call(url, token, method, path, body=None, headers=None, timeout=60):
+    """A request to Paperless. Redirects are not followed: the token must not wander."""
+    args = url, token, method, path, body, headers or {}, timeout
+    status, text = request(*args)
+    if status == 400 and not reason(text) and "HTTPS port" not in text:
+        # Django turns away host names it was not set up for, but Paperless always knows this one
+        again, answer = request(*args, host="localhost")
+        if again == 400 and not reason(answer):
+            raise PaperlessError("Paperless does not accept being called by this address (error 400). "
+                                 "Add it to PAPERLESS_ALLOWED_HOSTS.")
+        status, text = again, answer
+    if status == 400 and "HTTPS port" in text:
+        raise PaperlessError("This address needs https:// instead of http://.")
+    if status in (401, 403):
         raise PaperlessError("Paperless refused the token.")
-    if 300 <= r.status < 400:
+    if 300 <= status < 400:
         raise PaperlessError("Paperless redirects to another address. Enter that address instead.")
-    if r.status == 404:
+    if status == 404:
         raise PaperlessError("Something answers at that address, but it is not Paperless.")
-    if r.status != 200:
-        raise PaperlessError("Paperless answered with error %d." % r.status)
+    if status != 200:
+        why = reason(text)
+        raise PaperlessError("Paperless answered with error %d%s" % (status, ": " + why if why else "."))
     return text
 
 
@@ -91,7 +119,6 @@ class Slice:
 
     def __init__(self, f, start, size, prefix, suffix):
         self.f, self.left, self.head, self.tail = f, size, prefix, suffix
-        self.total = len(prefix) + size + len(suffix)
         f.seek(start)
 
     def read(self, n=65536):
@@ -107,12 +134,11 @@ class Slice:
 
 def send_document(url, token, f, start, size, name):
     mark = secrets.token_hex(16)
-    body = Slice(f, start, size,
-                 ('--%s\r\nContent-Disposition: form-data; name="document"; filename="%s"\r\n'
-                  'Content-Type: application/pdf\r\n\r\n' % (mark, name)).encode(),
-                 ("\r\n--%s--\r\n" % mark).encode())
-    call(url, token, "POST", "/api/documents/post_document/", body,
-         {"Content-Type": "multipart/form-data; boundary=" + mark, "Content-Length": str(body.total)})
+    head = ('--%s\r\nContent-Disposition: form-data; name="document"; filename="%s"\r\n'
+            'Content-Type: application/pdf\r\n\r\n' % (mark, name)).encode()
+    tail = ("\r\n--%s--\r\n" % mark).encode()
+    call(url, token, "POST", "/api/documents/post_document/", lambda: Slice(f, start, size, head, tail),
+         {"Content-Type": "multipart/form-data; boundary=" + mark, "Content-Length": str(len(head) + size + len(tail))})
 
 
 # ---------------------------------------------------------------- screens -----

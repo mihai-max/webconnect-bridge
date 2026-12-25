@@ -66,18 +66,30 @@ class Brother(Server):
 class PaperlessServer(Server):
     documents = []
     fail = 0
+    names = None            # like PAPERLESS_ALLOWED_HOSTS: other names get Django's bare 400
+    message = b"{}"
+
+    def refused(self):
+        if self.names is None or self.headers.get("Host") in self.names:
+            return False
+        self.answer(b"<h1>Bad Request (400)</h1>", "text/html", 400)
+        return True
 
     def do_GET(self):
+        if self.refused():
+            return None
         if self.headers.get("Authorization") != "Token " + TOKEN:
             return self.answer(b"{}", code=401)
         self.answer(b'{"count": 3}')
 
     def do_POST(self):
         body = self.body()
+        if self.refused():
+            return None
         if self.headers.get("Authorization") != "Token " + TOKEN:
             return self.answer(b"{}", code=401)
         if self.fail:
-            return self.answer(b"{}", code=self.fail, Location="http://elsewhere.example/")
+            return self.answer(self.message, code=self.fail, Location="http://elsewhere.example/")
         m = re.search(rb'name="document"; filename="([^"]+)"\r\nContent-Type: application/pdf\r\n\r\n(.*)\r\n--[0-9a-f]+--\r\n$',
                       body, re.S)
         type(self).documents.append((self.path, m[1].decode(), m[2]))
@@ -115,7 +127,9 @@ class Printer:
 
     def menu(self, path, xml=None):
         """One request on the kept-open menu connection; returns the unescaped answer."""
-        self.s = self.s or self.connect(paperless.MENU_HOST)
+        if self.s is None:
+            self.s = self.connect(paperless.MENU_HOST)
+            self.test.addCleanup(self.s.close)
         if xml is None:
             self.s.sendall(b"GET %s HTTP/1.1\r\nHost: x\r\n\r\n" % path.encode())
         else:
@@ -183,6 +197,7 @@ class ScanToPaperless(t.Base):
     def setUp(self):
         super().setUp()
         Brother.seen, Brother.hang_up, PaperlessServer.documents, PaperlessServer.fail = [], False, [], 0
+        PaperlessServer.names = None
         trust = ssl.create_default_context(cafile=self.ca)
         trust.check_hostname = False
         trust.verify_flags &= ~ssl.VERIFY_X509_STRICT
@@ -220,7 +235,7 @@ class ScanToPaperless(t.Base):
         self.assertEqual(p.menu("/account/x/"), OTHER.decode())
         # uploads for other services still go to Brother
         with p.connect(paperless.UPLOAD_HOST) as up:
-            up.sendall(b"POST /CloudProcessor/upload/ HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
+            up.sendall(b"POST /CloudProcessor/upload/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello")
             self.assertIn(b"200", p.read(up)[0])
         self.assertEqual(Brother.seen[-1][:2], ("/CloudProcessor/upload/", b"hello"))
         self.assertEqual(PaperlessServer.documents, [])
@@ -234,6 +249,7 @@ class ScanToPaperless(t.Base):
         self.assertEqual(len(self.dials), 3)
 
     def test_button_is_absent_until_configured(self):
+        Brother.hang_up = True      # otherwise the relay waits 30 s for more after the client left
         app.save_cfg({"paperless_url": "", "paperless_token": ""})
         p = Printer(self)
         s = p.connect(paperless.MENU_HOST)
@@ -255,6 +271,23 @@ class ScanToPaperless(t.Base):
         self.assertIn("does not answer", Printer(self).scan(b"%PDF-1.3 x"))
         p = Printer(self)
         self.assertIn("expired", p.menu("/paperless/scan/?job=nope", "<x/>"))
+
+    def test_paperless_that_only_knows_other_names(self):
+        PaperlessServer.names = ["docs.example", "localhost"]
+        paperless.test(self.url, TOKEN)
+        pdf = b"%PDF-1.3 " + os.urandom(200_000)
+        self.assertIn("Sent to Paperless.", Printer(self).scan(pdf))
+        self.assertEqual([d[2] for d in PaperlessServer.documents], [pdf])
+        with self.assertRaisesRegex(paperless.PaperlessError, "refused the token"):
+            paperless.test(self.url, "wrongwrong")
+        PaperlessServer.names = ["docs.example"]
+        with self.assertRaisesRegex(paperless.PaperlessError, "PAPERLESS_ALLOWED_HOSTS"):
+            paperless.test(self.url, TOKEN)
+
+    def test_reason_for_a_refused_document_is_shown(self):
+        PaperlessServer.fail = 400
+        with mock.patch.object(PaperlessServer, "message", b'{"document": ["File type not supported"]}'):
+            self.assertIn("error 400: File type not supported", Printer(self).scan(b"%PDF-1.3 x"))
 
     def test_upload_needs_a_running_job(self):
         with Printer(self).connect(paperless.UPLOAD_HOST) as up:

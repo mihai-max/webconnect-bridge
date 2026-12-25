@@ -58,6 +58,9 @@ menu, so the printer needs its internet connection.
 
 - The token is stored in `/data/config.json`, readable by its owner only. The web UI never shows it.
 - The printer has no login, so any device that can use the proxy can also send documents to Paperless.
+- Paperless answers error 400 to addresses it was not set up for. The bridge then asks again as
+  `localhost`, which a direct connection accepts. If a reverse proxy is in between, use the address
+  from Paperless's own `PAPERLESS_URL`, or add yours to its `PAPERLESS_ALLOWED_HOSTS`.
 - `PAPERLESS_URL` and `PAPERLESS_TOKEN` set the same values from the environment.
 
 ## Traffic recording
