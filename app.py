@@ -85,9 +85,10 @@ def _csv(name, default):
 UI_PASSWORD = os.environ.get("UI_PASSWORD", "")
 # Extra names the UI may be opened under when no password is set (see host_ok).
 UI_HOSTS = _csv("UI_HOSTS", "")
-# Downloading Brother's certificate set would overwrite the bridge's certificate.  The
-# version check (/certset/ver) stays: the printer makes it before every scan it sends.
-BLOCK_CERTSET = os.environ.get("BLOCK_CERTSET", "1").strip().lower() not in ("0", "false", "no", "off")
+# Brother's certificate set overwrites the bridge's certificate, which is then put back.
+# Blocking the download avoids that, but a printer that was switched off needs it: without
+# the current set it shows error 03.
+BLOCK_CERTSET = os.environ.get("BLOCK_CERTSET", "0").strip().lower() in ("1", "true", "yes", "on")
 # Domains the proxy will connect to, subdomains included.  "*" is any internet host.
 PROXY_ALLOW = _csv("PROXY_ALLOW", "brother.com,brother.co.jp,*")
 
@@ -476,6 +477,11 @@ def handle(conn, ctx):
             tally = Tally(RECORDER.open(target))
             tally.up(head)
             relay(conn, up, tally)
+            if is_certset_download(url.path):
+                note("the printer loaded a new certificate set, so the bridge certificate is put back now")
+                if PRINTER["state"] == "patched":
+                    PRINTER["state"] = "checking"
+                WAKE.set()
             return
         host_ctx = context_for(host, ctx)
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -708,14 +714,15 @@ class Console:
         tlog("*", "%d of %d bytes received%s" % (len(out), size, "" if len(out) == size else ", INCOMPLETE"))
         return bytes(out)
 
-    def put(self, addr, data):
+    def put(self, addr, data, done=0.0, share=1.0):
+        """Write byte by byte; done and share place this write in the progress of all writes."""
         sent = 0
         tlog(">", "Modify %X ... byte (%d commands, one per byte)" % (addr, len(data)))
         for i in range(len(data)):
             self.s.sendall(("Modify %X %02x byte\r" % (addr + i, data[i])).encode())
             sent += 1
             if sent % 16 == 0:
-                progress(60 + 35 * sent / len(data), "Writing the certificate")
+                progress(60 + 35 * (done + share * sent / len(data)), "Writing the certificate")
                 time.sleep(0.08); self._read(0.0)
 
     def close(self):
@@ -728,38 +735,48 @@ class Console:
 MIN_STORE = 3       # fewer certificates than this is not taken for the printer's store
 
 
-def find_slot(blob, slot_name, ca):
-    """Choose the certificate to replace.
+def find_slots(blob, slot_name, ca):
+    """Choose the certificates to replace, one in every copy of the store.
 
-    Returns (state, offset, length, name, names of all certificates found), where state
-    is "patched", "slot", "small" (nothing long enough) or "none"."""
-    found = []
+    Old copies stay in memory after the printer loads a new set, and nothing tells which
+    one it uses.  So each copy has to hold the bridge's certificate.
+
+    Returns (slots, installed, small, names): slots as (offset, length, name), whether the
+    certificate is already somewhere, whether a copy had nothing long enough, and the names
+    of all certificates found."""
+    stores, names, end = [], [], None
     for m in re.finditer(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----(\n*)", blob, re.S):
+        if end is None or m.start() - end > 256:        # not right behind the last one: another copy
+            stores.append([])
+        end = m.end()
         # newlines beyond the usual one are padding from an earlier, shorter patch
         room = len(m.group(0)) - min(1, len(m.group(1)))
         try:
             x = x509.load_pem_x509_certificate(m.group(0))
-            subject, root = x.subject.rfc4514_string(), x.subject == x.issuer
-            expires = x.not_valid_after_utc
+            cert = (x.subject.rfc4514_string(), x.subject == x.issuer, m.start(), room, x.not_valid_after_utc)
         except Exception:
-            found.append(("unreadable", None, m.start(), room, None))
+            cert = ("unreadable", None, m.start(), room, None)
+        stores[-1].append(cert)
+        names.append(cert[0])
+    slots, installed, small = [], False, False
+    for store in stores:
+        if ca in blob[store[0][2]:store[-1][2] + store[-1][3]]:
+            installed = True
             continue
-        found.append((subject, root, m.start(), room, expires))
-    names = [f[0] for f in found]
-    if ca in blob:
-        return "patched", None, None, "", names
-    readable = [f for f in found if f[4] is not None]
-    # First a bridge certificate from another installation, then the usual slot.
-    picks = ([f for f in readable if "WebConnect Bridge" in f[0]]
-             + [f for f in readable if slot_name in f[0]])
-    if len(readable) >= MIN_STORE:
-        # Otherwise any root will do, since all of the printer's TLS ends at the bridge.
-        # The one that expired first is the least likely to be missed.
-        picks += sorted((f for f in readable if f[1]), key=lambda f: f[4])
-    for name, _, off, room, _ in picks:
-        if room >= len(ca):
-            return "slot", off, room, name, names
-    return ("small" if picks else "none"), None, None, "", names
+        readable = [f for f in store if f[4] is not None]
+        # First a bridge certificate from another installation, then the usual slot.
+        picks = ([f for f in readable if "WebConnect Bridge" in f[0]]
+                 + [f for f in readable if slot_name in f[0]])
+        if len(readable) >= MIN_STORE:
+            # Otherwise any root will do, since all of the printer's TLS ends at the bridge.
+            # The one that expires first is the least likely to be missed.
+            picks += sorted((f for f in readable if f[1]), key=lambda f: f[4])
+        fit = next((f for f in picks if f[3] >= len(ca)), None)
+        if fit:
+            slots.append((fit[2], fit[3], fit[0]))
+        elif picks:
+            small = True
+    return slots, installed, small, names
 
 
 def short_name(subject):
@@ -824,29 +841,32 @@ def patch_printer(c, ca_pem_path, polite=False):
     con = Console(ip, c["telnet_password"], c["debug_code"])
     try:
         blob, missing = read_store(con, c, ip, polite)
-        state, off, L, name, names = find_slot(blob, c["slot_name"], ca)
-        if state == "patched":
+        slots, installed, small, names = find_slots(blob, c["slot_name"], ca)
+        if not slots and installed:
             return True, "The bridge certificate is installed."
         report_scan(names, missing)
-        if state == "small":
+        if not slots and small:
             return False, "None of the printer's certificates is long enough to hold the bridge certificate."
-        if state == "none" and missing:
+        if not slots and missing:
             return False, ("Part of the printer's memory could not be read, so its certificate store "
                            "was not found. Restart the printer and check again.")
-        if state == "none":
+        if not slots:
             return False, ("The printer answered, but its certificate store was not found in memory. "
                            "Restart the printer and check again. If that does not help, this model or "
                            "firmware may store it elsewhere.")
-        addr = c["store_lo"] + off
-        note("replacing %s at %#x" % (short_name(name), addr))
-        new = ca + b"\n" * (L - len(ca))
-        progress(60, "Writing the certificate")
-        con.put(addr, new)
-        progress(96, "Verifying the certificate")
-        ok = con.dump(addr, L) == new
-        note("patched slot %#x (%d B): %s" % (addr, L, "verified" if ok else "MISMATCH"),
-             "info" if ok else "error")
-        if ok:
+        good = True
+        for n, (off, L, name) in enumerate(slots):
+            addr = c["store_lo"] + off
+            note("replacing %s at %#x" % (short_name(name), addr))
+            new = ca + b"\n" * (L - len(ca))
+            progress(60 + 35 * n / len(slots), "Writing the certificate")
+            con.put(addr, new, n / len(slots), 1 / len(slots))
+            ok = con.dump(addr, L) == new
+            good = good and ok
+            note("patched slot %#x (%d B): %s" % (addr, L, "verified" if ok else "MISMATCH"),
+                 "info" if ok else "error")
+        progress(98, "Verifying the certificate")
+        if good:
             return True, "The bridge certificate is installed."
         return False, "The certificate was written but did not read back correctly. Restart the printer."
     finally:

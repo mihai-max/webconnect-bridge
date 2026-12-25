@@ -73,7 +73,7 @@ class FakePrinter:
     def __init__(self, ip, port, store=None, max_dump=0x8000):
         self.connections = 0
         self.max_dump = max_dump
-        self.mem = bytearray(0x2000)
+        self.mem = bytearray(0x4000)
         store = store or old_root()
         self.mem[0x103:0x103 + len(store)] = store
         self.srv = socket.create_server((ip, port))
@@ -231,6 +231,24 @@ class Printer(Base):
         self.assertEqual(p.mem[i:i + len(certs[1])], ca.ljust(len(certs[1]), b"\n"))
         self.assertEqual(p.mem[:i], before[:i])
         self.assertEqual(p.mem[i + len(certs[1]):], before[i + len(certs[1]):])
+
+    def test_every_copy_of_the_store_is_patched(self):
+        """After the printer loads a new set, our certificate may only be in an old copy."""
+        with open(self.ca, "rb") as f:
+            ca = f.read().strip()
+        old = b"\n".join([old_root("Old A"), ca.ljust(1300, b"\n"), old_root("Old B")]) + b"\n"
+        new = b"\n".join(old_root("New %s" % x, days=n) for n, x in ((5, "A"), (3, "B"), (9, "C"))) + b"\n"
+        mock.patch.dict(app.DEFAULTS, store_hi=LO + 0x3000).start()
+        p, before, ca = self.check_once(store=old + bytes(700) + new)
+        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
+        self.assertEqual(bytes(p.mem).count(ca), 2)
+        split = before.index(new)
+        self.assertEqual(p.mem[:split], before[:split])                 # the old copy was fine
+        written = [e["text"] for e in app.EVENTS if e["text"].startswith("replacing")]
+        self.assertIn("New B", written[-1])
+        app.EVENTS.clear()
+        app.check_printer(self.ca)                                      # and that is enough
+        self.assertFalse([e for e in app.EVENTS if "replacing" in e["text"]])
 
     def test_a_lone_unknown_certificate_is_left_alone(self):
         p, before, _ = self.check_once(store=old_root("Something else"))
@@ -543,6 +561,8 @@ class Proxy(Base):
                 self.assertIn(b"403", reply, (host, req))
 
     def test_certificate_set_is_not_fetched(self):
+        self.assertFalse(app.BLOCK_CERTSET)             # a printer that was off needs the download
+        mock.patch.object(app, "BLOCK_CERTSET", True).start()
         dial = mock.patch.object(app, "connect", side_effect=OSError("dialled out")).start()
         for path in ("/certset/certfile", "/CertSet/certfile?x=1", "/%63ertset/certfile", "/a/certset/certfile", "/certset/"):
             s, reply = self.ask(b"GET http://moi.bwc.brother.com%s HTTP/1.0\r\n\r\n" % path.encode())
@@ -556,6 +576,27 @@ class Proxy(Base):
         mock.patch.object(app, "BLOCK_CERTSET", False).start()
         self.ask(b"GET http://moi.bwc.brother.com/certset/certfile HTTP/1.0\r\n\r\n")[0].close()
         self.assertTrue(wait_for(lambda: dial.call_count == 2))
+
+    def test_new_certificate_set_starts_a_check(self):
+        web = socket.create_server(("127.0.0.1", 0))
+        addr = web.getsockname()
+
+        def serve():
+            for _ in range(2):
+                c, _ = web.accept()
+                c.recv(500)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n22")
+                c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        mock.patch.object(app, "connect", lambda *a: socket.create_connection(addr)).start()
+        for path, woken in ((b"ver", False), (b"certfile", True)):
+            app.PRINTER["state"] = "patched"
+            app.WAKE.clear()
+            s, reply = self.ask(b"GET http://cu.bwc.brother.com/certset/%s HTTP/1.1\r\n\r\n" % path)
+            s.close()
+            self.assertIn(b"22", reply)
+            self.assertEqual(app.WAKE.wait(3 if woken else 0.5), woken)
+            self.assertEqual(app.PRINTER["state"], "checking" if woken else "patched")
 
     def test_restricted_to_listed_hosts(self):
         mock.patch.object(app, "PROXY_ALLOW", ["brother.com"]).start()
