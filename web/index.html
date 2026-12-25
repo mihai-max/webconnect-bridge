@@ -89,6 +89,24 @@
     <p class="more"><a href="/telnet.log" target="_blank">Open the telnet log</a> to see what the bridge and the printer said to each other.</p>
   </section>
 
+  <section class="paperless" aria-labelledby="h-paperless">
+    <h2 id="h-paperless">Scan to Paperless-ngx</h2>
+    <p class="hint">Adds a Paperless button to the Web Connect menu on the printer. Those scans go from the bridge straight to Paperless.</p>
+    <form id="paperless" novalidate>
+      <label for="paperless_url">Paperless address</label>
+      <input id="paperless_url" name="url" type="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.0.5:8000" aria-describedby="paperless-url-hint paperless-msg">
+      <p class="hint" id="paperless-url-hint">Use a network address. “localhost” usually doesn’t work from inside Docker.</p>
+      <label for="paperless_token">API token</label>
+      <input id="paperless_token" name="token" type="password" autocomplete="off" aria-describedby="paperless-token-hint paperless-msg">
+      <p class="hint" id="paperless-token-hint">In Paperless, open your profile from the user menu and copy the API token.</p>
+      <div class="actions">
+        <button class="primary" type="submit">Test and save</button>
+        <button id="paperless-remove" type="button" hidden>Remove Paperless</button>
+      </div>
+      <p class="msg" id="paperless-msg" role="status"></p>
+    </form>
+  </section>
+
   <section class="recording" aria-labelledby="h-recording">
     <h2 id="h-recording">Traffic recording</h2>
     <label class="switch"><input type="checkbox" role="switch" id="record"> Record decrypted traffic</label>

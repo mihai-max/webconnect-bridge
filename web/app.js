@@ -81,6 +81,9 @@ function render(s) {
   text($("check"), checking ? "Checking printer" : "Check printer now");
 
   renderRecording(s.recording, s.password);
+  if (!paperlessDirty) paperless.url.value = s.paperless.url;
+  paperless.token.placeholder = s.paperless.ready ? "Saved" : "";
+  $("paperless-remove").hidden = !s.paperless.ready;
 
   if (!dirty) {
     form.printer_ip.value = s.settings.printer_ip;
@@ -202,6 +205,41 @@ $("check").addEventListener("click", async () => {
     message(problem(err), true);
   }
 });
+
+const paperless = $("paperless");
+let paperlessDirty = false;
+
+async function savePaperless(body, done) {
+  const buttons = paperless.querySelectorAll("button");
+  const say = (value, error = false) => {
+    text($("paperless-msg"), value);
+    $("paperless-msg").classList.toggle("error", error);
+  };
+  buttons.forEach((b) => { b.disabled = true; });
+  say(body.url ? "Testing the connection" : "");
+  try {
+    await post("/paperless", body);
+    paperless.token.value = "";
+    paperlessDirty = false;
+    say(done);
+    await refresh();
+  } catch (err) {
+    say(problem(err), true);
+  }
+  buttons.forEach((b) => { b.disabled = false; });
+}
+paperless.addEventListener("input", () => { paperlessDirty = true; text($("paperless-msg"), ""); });
+paperless.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (!paperless.url.value.trim()) {
+    text($("paperless-msg"), "Enter the address of Paperless.");
+    $("paperless-msg").classList.add("error");
+    return paperless.url.focus();
+  }
+  savePaperless({ url: paperless.url.value, token: paperless.token.value },
+    "Connected. Open Web Connect on the printer again to see the Paperless button.");
+});
+$("paperless-remove").addEventListener("click", () => savePaperless({ url: "" }, "Paperless removed."));
 
 async function recordAction(path, body) {
   try {

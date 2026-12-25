@@ -39,6 +39,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+import paperless
 from recording import Recorder
 
 # Old TLS and the odd serial numbers of 1990s root certificates are the point here.
@@ -58,6 +59,8 @@ DEFAULTS = {
     "store_hi": 0x4A700000,
     "slot_name": "GlobalSign Root CA",
     "watch_seconds": 120,
+    "paperless_url": os.environ.get("PAPERLESS_URL", ""),
+    "paperless_token": os.environ.get("PAPERLESS_TOKEN", ""),
     "sans": ["moi.bwc.brother.com", "connections.brother.com",
              "ppv.bwc.brother.com", "mail.bwc.brother.com"],
 }
@@ -262,13 +265,45 @@ def connect(addresses, port):
 RECORDER = Recorder()
 
 
-def relay(client, up, record=None):
-    """Copy both ways until either side is done, and return what was transferred.
+def paperless_settings():
+    c = cfg()
+    return c["paperless_url"], c["paperless_token"]
+
+
+PAPERLESS = paperless.Menu(paperless_settings, note)
+
+
+class Tally:
+    """Counts one connection's traffic, for the statistics and the recording."""
+
+    def __init__(self, record):
+        self.record = record
+        self.total = {"bytes_up": 0, "bytes_down": 0, "answer": ""}
+
+    def add(self, key, d):
+        STATS[key] += len(d)
+        self.total[key] += len(d)
+        RECORDER.add(self.record, key, d)
+        if key == "bytes_down" and not self.total["answer"]:
+            m = re.match(rb"HTTP/1\.[01] (\d{3})", d)
+            self.total["answer"] = "HTTP " + m.group(1).decode() if m else "not HTTP"
+
+    def up(self, d):
+        self.add("bytes_up", d)
+
+    def down(self, d):
+        self.add("bytes_down", d)
+
+
+def relay(client, up, tally, first=b""):
+    """Copy both ways until either side is done; first is what was already read from the client.
 
     One thread does it all, because an ssl connection must not be read and written by two
     threads at once."""
-    buf = {client: bytearray(), up: bytearray()}            # waiting to be sent to that side
-    total = {"bytes_up": 0, "bytes_down": 0, "answer": ""}
+    buf = {client: bytearray(), up: bytearray(first)}       # waiting to be sent to that side
+    total = tally.total
+    if first:
+        tally.up(first)
     ended = set()                                           # sides that sent everything
     active = time.monotonic()
     for s in buf:
@@ -289,12 +324,7 @@ def relay(client, up, record=None):
                     if d:
                         busy = True
                         buf[dst] += d
-                        STATS[key] += len(d)
-                        total[key] += len(d)
-                        RECORDER.add(record, key, d)
-                        if key == "bytes_down" and not total["answer"]:
-                            m = re.match(rb"HTTP/1\.[01] (\d{3})", d)
-                            total["answer"] = "HTTP " + m.group(1).decode() if m else "not HTTP"
+                        tally.add(key, d)
                     else:
                         ended.add(src)
             if buf[dst]:
@@ -307,7 +337,7 @@ def relay(client, up, record=None):
                 except ssl.SSLWantReadError:
                     pass
                 except (OSError, ValueError):
-                    return total
+                    return
         if busy:
             active = time.monotonic()
             continue
@@ -327,7 +357,10 @@ def relay(client, up, record=None):
                 s.unwrap()                                  # say goodbye, without waiting for a reply
             except (OSError, ValueError):
                 pass
-    return total
+
+
+class NoUpstream(Exception):
+    """The server the printer asked for cannot be reached; already logged."""
 
 
 def handle(conn, ctx):
@@ -355,6 +388,10 @@ def handle(conn, ctx):
             note("kept the printer's certificates: did not pass on %s" % target)
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
+        if not tunnel and host == paperless.MENU_HOST and url.path == paperless.ICON_PATH:
+            with open(os.path.join(WEB, "paperless.jpg"), "rb") as f:
+                paperless.reply(conn, lambda d: None, f.read(), b"image/jpeg")
+            return
         try:
             addresses = resolve(host, port, 443 if tunnel else 80)
         except Blocked as e:
@@ -367,9 +404,9 @@ def handle(conn, ctx):
             socks.append(up)
             up.sendall(head)
             note("HTTP %s" % target)
-            record = RECORDER.open(target)
-            RECORDER.add(record, "bytes_up", head)
-            relay(conn, up, record)
+            tally = Tally(RECORDER.open(target))
+            tally.up(head)
+            relay(conn, up, tally)
             return
         host_ctx = context_for(host, ctx)
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -385,19 +422,36 @@ def handle(conn, ctx):
         STATS["tls"] += 1
         seen = {"at": time.time(), "host": host, "printer_tls": client.version() or "",
                 "upstream_tls": "", "error": ""}
+        tally = Tally(RECORDER.open("https://%s" % host))
+
+        def dial():
+            try:
+                raw = connect(addresses, 443)
+                socks.append(raw)
+                up = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+                socks.append(up)
+            except OSError as e:
+                LINK.update(seen, ok=False, error=clean(e, 160))
+                note("could not connect to %s: %s" % (host, e), "error")
+                raise NoUpstream from None
+            LINK.update(seen, ok=True, at=time.time(), upstream_tls=up.version() or "")
+            note("%s from the printer, %s to %s" % (LINK["printer_tls"], LINK["upstream_tls"], host))
+            return up
+
+        on = PAPERLESS.enabled()
         try:
-            raw = connect(addresses, 443)
-            socks.append(raw)
-            up = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
-            socks.append(up)
-        except OSError as e:
-            LINK.update(seen, ok=False, error=clean(e, 160))
+            if on and host == paperless.MENU_HOST:
+                paperless.serve_menu(client, dial, PAPERLESS, tally.up, tally.down)
+            else:
+                first = b""
+                if on and host == paperless.UPLOAD_HOST:
+                    first = paperless.serve_uploads(client, PAPERLESS, tally.up, tally.down, DATA)
+                if first or not tally.total["bytes_up"]:
+                    relay(client, dial(), tally, first)
+        except NoUpstream:
             STATS["errors"] += 1
-            note("could not connect to %s: %s" % (host, e), "error")
             return
-        LINK.update(seen, ok=True, upstream_tls=up.version() or "")
-        note("%s from the printer, %s to %s" % (LINK["printer_tls"], LINK["upstream_tls"], host))
-        done = relay(client, up, RECORDER.open("https://%s" % host))
+        done = tally.total
         if not done["bytes_up"]:
             note("the printer left %s without asking for anything; it may not trust the certificate" % host, "error")
             recheck_soon()
@@ -954,7 +1008,8 @@ class UI(BaseHTTPRequestHandler):
                 "now": time.time(), "uptime": int(time.time() - STATS["started"]),
                 "printer": PRINTER, "progress": PROGRESS, "link": LINK, "traffic": STATS, "events": list(EVENTS),
                 "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
-                "password": bool(UI_PASSWORD), "recording": RECORDER.status()})
+                "password": bool(UI_PASSWORD),
+                "paperless": {"url": c["paperless_url"], "ready": PAPERLESS.enabled()}, "recording": RECORDER.status()})
         if path == "/telnet.log":
             return self._send(200, "Telnet log, times in UTC.  > sent   < received   * remark\n\n"
                               + ("\n".join(TELNET_LOG) or "Nothing yet. Save a printer address first.") + "\n")
@@ -1011,6 +1066,8 @@ class UI(BaseHTTPRequestHandler):
             progress(0, "Starting the check")
             WAKE.set()
             return self._json(200, {})
+        if self.path == "/paperless":
+            return self._save_paperless(form)
         if self.path == "/record":
             if not isinstance(form.get("on"), bool):
                 return self._json(400, {"error": "Send on as true or false."})
@@ -1026,6 +1083,28 @@ class UI(BaseHTTPRequestHandler):
             note("traffic recording deleted")
             return self._json(200, {})
         self._json(404, {"error": "Not found"})
+
+
+    def _save_paperless(self, form):
+        url, token = (form.get(k, "").strip() if isinstance(form.get(k, ""), str) else "" for k in ("url", "token"))
+        old_url, old_token = paperless_settings()
+        if not url:
+            save_cfg({"paperless_url": "", "paperless_token": ""})
+            note("Paperless button removed")
+            return self._json(200, {})
+        try:
+            url = paperless.check_url(url)
+            if not token:
+                # never send the stored token to an address someone just typed in
+                if url != old_url or not old_token:
+                    raise paperless.PaperlessError("Enter the API token for this address.")
+                token = old_token
+            paperless.test(url, paperless.check_token(token))
+        except paperless.PaperlessError as e:
+            return self._json(400, {"error": str(e)})
+        save_cfg({"paperless_url": url, "paperless_token": token})
+        note("Paperless connected at %s" % url)
+        return self._json(200, {})
 
 
 def main():

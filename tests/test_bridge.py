@@ -296,7 +296,7 @@ class WebSecurity(Base):
         self.assertEqual(self.req("GET", "/").getheader("Location"), "/login")
         for path in ("/status.json", "/ca.pem", "/telnet.log", "/recording.txt", "/recording.zip", "/nope"):
             self.assertEqual(self.req("GET", path).status, 401, path)
-        for path in ("/config", "/check", "/logout", "/record", "/record/delete"):
+        for path in ("/config", "/check", "/logout", "/record", "/record/delete", "/paperless"):
             self.assertEqual(self.req("POST", path, {}).status, 401, path)
         for path in ("/healthz", "/login", "/style.css"):
             self.assertEqual(self.req("GET", path).status, 200, path)
@@ -392,6 +392,10 @@ class WebSecurity(Base):
             self.assertNotIn(s, recording.redact(text % s), text)
         self.assertNotIn("me@mail.example", recording.redact("to me@mail.example or me%40mail.example"))
         self.assertIn('"pin": "[hidden', recording.redact('{"pin": "1234"}'))
+        for text in ("params=dbMibKey%%3A%s&x=1", "<Value>%s:abcdefghijklmnopqrstuvwxyz0123</Value>", "selectedAlbumId=%s"):
+            self.assertNotIn(s, recording.redact(text % s), text)
+        for text in ("<HexValue>%s</HexValue>", "User-Agent: Serio/1.00 (DCP-1/1.2) %s"):
+            self.assertNotIn("0123456789ab", recording.redact(text % "0123456789ab"), text)
         for keep in ("shipping=fast", '{"status": "ok", "name": "Dropbox"}', "Content-Length: 12", "<name>Dropbox</name>"):
             self.assertEqual(recording.redact(keep), keep)
 
@@ -645,8 +649,8 @@ class Proxy(Base):
             old.minimum_version = old.maximum_version = ssl.TLSVersion.TLSv1
             bridge_in, printer = pair(up_ctx, old, "TLSv1")
             server, bridge_out = pair(up_ctx, trust, "TLSv1.3")
-            result = {}
-            work = [lambda: result.update(total=app.relay(bridge_in, bridge_out)),
+            result, tally = {}, app.Tally(None)
+            work = [lambda: result.update(total=app.relay(bridge_in, bridge_out, tally) or tally.total),
                     lambda: result.update(server=read(server, size))]
 
             def serve():
@@ -675,7 +679,7 @@ class Proxy(Base):
         a, b = socket.socketpair()
         c, d = socket.socketpair()
         done = {}
-        relay = threading.Thread(target=lambda: done.update(app.relay(b, c)))
+        relay = threading.Thread(target=lambda: app.relay(b, c, app.Tally(None)))
         relay.start()
         left, right = os.urandom(size), os.urandom(size)
 

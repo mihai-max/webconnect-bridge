@@ -106,7 +106,7 @@ class Recorder:
 # --------------------------------------------------------------- secrets -----
 # Every repeat is bounded and starts at the edge of a word, so odd input stays fast.
 KEY = (r"(?<![\w.:-])[\w.:-]{0,60}(?:token|secret|passw|pwd|session|auth|signature|credential|cookie|api[_-]?key|"
-       r"access[_-]?key|private[_-]?key|(?<![a-z])(?:pin|sig|sid|jwt)(?![a-z]))[\w.:-]{0,60}")
+       r"mibkey|albumid|access[_-]?key|private[_-]?key|(?<![a-z])(?:pin|sig|sid|jwt)(?![a-z]))[\w.:-]{0,60}")
 RULES = [re.compile(p, re.I) for p in (
     r"^(?P<a>" + KEY + r":[ \t]*)(?P<v>[^\r\n]+)",                                      # header
     r"(?P<a>\"" + KEY + r"\"\s*:\s*\")(?P<v>(?:\\.|[^\"\\])+)",                         # JSON text
@@ -114,6 +114,9 @@ RULES = [re.compile(p, re.I) for p in (
     r"(?P<a><(?P<t>" + KEY + r")(?:\s[^<>]{0,400})?>\s{0,20}(?:<!\[CDATA\[)?)(?P<v>[^<\]]+)",      # XML
     r"(?P<a>name=\"" + KEY + r"\"[^\r\n]{0,300}(?:\r?\n[^\r\n]{1,300}){0,6}\r?\n\r?\n)(?P<v>[^\r\n]+)",  # form part
     r"(?P<a>" + KEY + r"=[\"']?)(?P<v>[^&\s\"'<>;,]+)",                     # query, form, attribute
+    r"(?P<a>dbMibKey(?:%3A|:|=))(?P<v>[^&\s\"'<>;,]+)",                                  # the printer's account code
+    r"(?P<a><Value>)(?P<v>[^\s<]{32,})(?=<)",
+    r"(?P<a><HexValue>|Serio/[^\r\n]{0,80}\) )(?P<v>[0-9a-f]{12})\b",                     # hardware address
     r"(?P<a>\b(?:Bearer|Basic|OAuth)\s+)(?P<v>[\w.~+/=-]{8,})",
     r"(?P<a>)(?P<v>(?<![\w-])eyJ[\w-]{1,4000}\.[\w-]{1,8000}\.[\w-]*)",                                       # JWT anywhere
 )]

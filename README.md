@@ -49,6 +49,17 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | `UI_HOSTS` | empty | extra host names the UI may be opened under when no password is set |
 | `TELNET_PASSWORD` | `access` | the printer's telnet password |
 
+## Scan to Paperless-ngx
+
+Enter the address and API token of your Paperless-ngx under *Scan to Paperless-ngx* in the web UI.
+The bridge then adds a **Paperless** button to the Web Connect menu on the printer. Scans sent with
+it go from the bridge straight to Paperless as PDF. Brother's server still provides the rest of the
+menu, so the printer needs its internet connection.
+
+- The token is stored in `/data/config.json`, readable by its owner only. The web UI never shows it.
+- The printer has no login, so any device that can use the proxy can also send documents to Paperless.
+- `PAPERLESS_URL` and `PAPERLESS_TOKEN` set the same values from the environment.
+
 ## Traffic recording
 
 The switch under *Traffic recording* keeps a decrypted copy of what the printer and the servers
