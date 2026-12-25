@@ -129,6 +129,7 @@ class Base(unittest.TestCase):
         mock.patch.object(app, "SESSIONS", app.Sessions()).start()
         mock.patch.object(app, "RECORDER", app.Recorder()).start()
         mock.patch.object(app, "PRINTER_BUSY", app.Busy()).start()
+        mock.patch.object(app, "GATE", app.Gate()).start()
         app.write_private(app.CFG_PATH, b"{}")
         app.save_cfg({"printer_ip": "", "watch_seconds": 120})
         app.PRINTER.update(ip="", state="unset", message="", checked_at=None)
@@ -331,6 +332,17 @@ class Printer(Base):
         mock.patch.object(app.Console, "dump", dump).start()
         app.check_printer(self.ca)
         self.assertEqual(a.connections, before + 1)
+
+    def test_patch_after_a_download_does_not_wait(self):
+        app.GATE.downloaded()
+        with app.PRINTER_BUSY:
+            p, _, ca = self.check_once()
+        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
+        self.assertFalse(app.GATE.allows())
+        p.mem[:] = bytes(len(p.mem))                        # switched off and on again
+        p.mem[0x103:0x103 + 1300] = old_root().ljust(1300, b"\n")
+        app.check_printer(self.ca)
+        self.assertTrue(app.GATE.allows())
 
     def test_unreachable_printer_is_reported(self):
         app.save_cfg({"printer_ip": "127.0.0.4"})
@@ -561,8 +573,7 @@ class Proxy(Base):
                 self.assertIn(b"403", reply, (host, req))
 
     def test_certificate_set_is_not_fetched(self):
-        self.assertFalse(app.BLOCK_CERTSET)             # a printer that was off needs the download
-        mock.patch.object(app, "BLOCK_CERTSET", True).start()
+        mock.patch.object(app, "BLOCK_CERTSET", "1").start()
         dial = mock.patch.object(app, "connect", side_effect=OSError("dialled out")).start()
         for path in ("/certset/certfile", "/CertSet/certfile?x=1", "/%63ertset/certfile", "/a/certset/certfile", "/certset/"):
             s, reply = self.ask(b"GET http://moi.bwc.brother.com%s HTTP/1.0\r\n\r\n" % path.encode())
@@ -573,7 +584,7 @@ class Proxy(Base):
         # everything else still goes out, and so does this when switched off
         self.ask(b"GET http://moi.bwc.brother.com/certset/ver HTTP/1.0\r\n\r\n")[0].close()
         self.assertTrue(wait_for(lambda: dial.call_count == 1))
-        mock.patch.object(app, "BLOCK_CERTSET", False).start()
+        mock.patch.object(app, "BLOCK_CERTSET", "0").start()
         self.ask(b"GET http://moi.bwc.brother.com/certset/certfile HTTP/1.0\r\n\r\n")[0].close()
         self.assertTrue(wait_for(lambda: dial.call_count == 2))
 
@@ -597,6 +608,53 @@ class Proxy(Base):
             self.assertIn(b"22", reply)
             self.assertEqual(app.WAKE.wait(3 if woken else 0.5), woken)
             self.assertEqual(app.PRINTER["state"], "checking" if woken else "patched")
+
+    def test_certificate_set_is_let_through_once(self):
+        version, whole = [b"22"], [True]
+        web = socket.create_server(("127.0.0.1", 0))
+        addr = web.getsockname()
+
+        def serve():
+            while True:
+                c, _ = web.accept()
+                body = version[0] if b"/ver" in c.recv(500) else b"x" * 5000
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body) + (not whole[0]), body))
+                c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        mock.patch.object(app, "connect", lambda *a: socket.create_connection(addr)).start()
+
+        def get(name):
+            s, reply = self.ask(b"GET http://cu.bwc.brother.com/certset/%s HTTP/1.1\r\n\r\n" % name)
+            while s.recv(65536):
+                pass
+            s.close()
+            time.sleep(0.1)
+            return b"200" in reply[:20]
+        get(b"ver")
+        whole[0] = False
+        self.assertTrue(get(b"certfile"))                   # cut short: does not count
+        whole[0] = True
+        self.assertTrue(get(b"certfile"))                   # the one that is needed
+        self.assertTrue(app.GATE.restoring)
+        self.assertFalse(get(b"certfile"))
+        app.GATE.refused()                                  # expected until it is patched again
+        app.GATE.checked(was_missing=True)                  # patched because of the download
+        self.assertFalse(get(b"certfile"))
+        app.GATE.checked(was_missing=False)
+        self.assertFalse(get(b"certfile"))
+        self.assertTrue(get(b"ver"))                        # the version check always works
+        app.GATE.checked(was_missing=True)                  # now it was lost: the printer was off
+        self.assertTrue(get(b"certfile"))
+        self.assertFalse(get(b"certfile"))
+        app.GATE.checked(was_missing=True)
+        app.GATE.refused()                                  # patched, but the printer does not agree
+        self.assertTrue(get(b"certfile"))
+        app.GATE.checked(was_missing=True)
+        self.assertFalse(get(b"certfile"))
+        version[0] = b"23"                                  # Brother has a newer set
+        get(b"ver")
+        self.assertTrue(get(b"certfile"))
+        self.assertFalse(get(b"certfile"))
 
     def test_restricted_to_listed_hosts(self):
         mock.patch.object(app, "PROXY_ALLOW", ["brother.com"]).start()

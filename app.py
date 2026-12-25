@@ -85,10 +85,9 @@ def _csv(name, default):
 UI_PASSWORD = os.environ.get("UI_PASSWORD", "")
 # Extra names the UI may be opened under when no password is set (see host_ok).
 UI_HOSTS = _csv("UI_HOSTS", "")
-# Brother's certificate set overwrites the bridge's certificate, which is then put back.
-# Blocking the download avoids that, but a printer that was switched off needs it: without
-# the current set it shows error 03.
-BLOCK_CERTSET = os.environ.get("BLOCK_CERTSET", "0").strip().lower() in ("1", "true", "yes", "on")
+# Brother's certificate set overwrites the bridge's certificate: "auto" lets the printer
+# download it once whenever it needs it, "1" never and "0" always.
+BLOCK_CERTSET = os.environ.get("BLOCK_CERTSET", "auto").strip().lower()
 # Domains the proxy will connect to, subdomains included.  "*" is any internet host.
 PROXY_ALLOW = _csv("PROXY_ALLOW", "brother.com,brother.co.jp,*")
 
@@ -228,6 +227,60 @@ def read_head(s, limit=8192, seconds=30):
     return d
 
 
+class Gate:
+    """Decides when the printer may download Brother's certificate set.
+
+    A printer that was switched off falls back to an old set and needs the current one, or
+    it shows error 03.  Once it has that and the bridge's certificate is back in place, more
+    downloads would only remove it again, so they are blocked until the printer turns up
+    without the certificate, refuses it, or Brother publishes another version."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.may = True
+        self.restoring = False      # the certificate is missing because of a download
+        self.version = self.loaded = None
+
+    def allows(self):
+        if BLOCK_CERTSET in ("0", "false", "no", "off"):
+            return True
+        if BLOCK_CERTSET in ("1", "true", "yes", "on"):
+            return False
+        with self.lock:
+            return self.may or self.version != self.loaded
+
+    def saw_version(self, version):
+        with self.lock:
+            self.version = version
+
+    def downloaded(self):
+        with self.lock:
+            self.may, self.restoring, self.loaded = False, True, self.version
+
+    def checked(self, was_missing):
+        """After a finished check: whether the certificate had to be written."""
+        with self.lock:
+            if was_missing and not self.restoring:
+                self.may = True
+            self.restoring = False
+
+    def refused(self):
+        with self.lock:
+            self.may = self.may or not self.restoring
+
+
+GATE = Gate()
+
+
+def http_body(data):
+    """Body of a complete, successful answer, else None."""
+    head, end, body = data.partition(b"\r\n\r\n")
+    length = re.search(rb"(?im)^content-length:\s*(\d{1,9})\s*$", head)
+    if not end or not re.match(rb"HTTP/1\.[01] 200\b", head) or length and len(body) < int(length[1]):
+        return None
+    return body
+
+
 def is_certset_download(path):
     path = unquote(path).lower()
     return "/certset/" in path and not path.endswith("/certset/ver")
@@ -316,11 +369,15 @@ class Tally:
     def __init__(self, record):
         self.record = record
         self.total = {"bytes_up": 0, "bytes_down": 0, "answer": ""}
+        self.keep = False           # collect the answer, for the small certificate set files
+        self.got = b""
 
     def add(self, key, d):
         STATS[key] += len(d)
         self.total[key] += len(d)
         RECORDER.add(self.record, key, d)
+        if self.keep and key == "bytes_down" and len(self.got) < 4 << 20:
+            self.got += d
         if key == "bytes_down" and not self.total["answer"]:
             m = re.match(rb"HTTP/1\.[01] (\d{3})", d)
             self.total["answer"] = "HTTP " + m.group(1).decode() if m else "not HTTP"
@@ -454,8 +511,8 @@ def handle(conn, ctx):
             host, port = url.hostname, url.port or (443 if tunnel else 80)
         except ValueError:
             host, port = None, 0
-        if BLOCK_CERTSET and not tunnel and host and is_certset_download(url.path):
-            note("kept the printer's certificates: did not pass on %s" % target)
+        if not tunnel and host and is_certset_download(url.path) and not GATE.allows():
+            note("kept the printer's certificates: blocked %s" % target)
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         if not tunnel and host == paperless.MENU_HOST and url.path == paperless.ICON_PATH:
@@ -476,12 +533,17 @@ def handle(conn, ctx):
             note("HTTP %s" % target)
             tally = Tally(RECORDER.open(target))
             tally.up(head)
+            tally.keep = "/certset/" in unquote(url.path).lower()
             relay(conn, up, tally)
-            if is_certset_download(url.path):
+            body = http_body(tally.got) if tally.keep else None
+            if body and is_certset_download(url.path):
+                GATE.downloaded()
                 note("the printer loaded a new certificate set, so the bridge certificate is put back now")
                 if PRINTER["state"] == "patched":
                     PRINTER["state"] = "checking"
                 WAKE.set()
+            elif body and len(body) < 100:
+                GATE.saw_version(body.strip())
             return
         host_ctx = context_for(host, ctx)
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -607,6 +669,7 @@ def make_host_context(host):
 
 def recheck_soon():
     """The printer refused a certificate: it may have reloaded its own store."""
+    GATE.refused()
     if PRINTER["state"] == "patched" and time.time() - (PRINTER["checked_at"] or 0) > 30:
         WAKE.set()
 
@@ -842,6 +905,8 @@ def patch_printer(c, ca_pem_path, polite=False):
     try:
         blob, missing = read_store(con, c, ip, polite)
         slots, installed, small, names = find_slots(blob, c["slot_name"], ca)
+        if slots or installed:
+            GATE.checked(was_missing=bool(slots))
         if not slots and installed:
             return True, "The bridge certificate is installed."
         report_scan(names, missing)
@@ -885,7 +950,8 @@ def check_printer(ca_pem_path):
     before = PRINTER["state"], PRINTER["message"]
     # A printer that is connected has the certificate, so the check can wait.
     progress(1, "Waiting for the printer to finish its work")
-    polite = PRINTER_BUSY.wait()
+    # Right after a download it is known to be missing, and nothing works until it is back.
+    polite = not GATE.restoring and PRINTER_BUSY.wait()
     if cfg()["printer_ip"] != ip:
         WAKE.set()
         return
