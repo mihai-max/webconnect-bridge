@@ -143,6 +143,8 @@ the watcher fixes it within two minutes — or press **Check printer now**.
 
 - The debug unlock code must be sent **twice** (`SET USER 640184.571119`), otherwise the console stays in normal mode.
 - `Modify` needs **byte** writes when the address isn't 4-byte aligned; word writes land elsewhere.
+- `STORE_LO` and `STORE_HI` set the memory range that is scanned for the certificate store (default
+  `0x4A600000`–`0x4A700000`). Widen it if the store sits elsewhere on your model.
 - The usual slot is `GlobalSign Root CA`. If the store does not have it, the bridge replaces another root, starting with the one that expired first. The activity log names it.
 - The cert-store address **moves between boots**, so it is found by scanning `0x4a600000–0x4a700000`, not hard-coded.
 
