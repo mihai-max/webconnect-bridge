@@ -49,6 +49,18 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | `UI_HOSTS` | empty | extra host names the UI may be opened under when no password is set |
 | `TELNET_PASSWORD` | `access` | the printer's telnet password |
 
+## Traffic recording
+
+The switch under *Traffic recording* keeps a decrypted copy of what the printer and the servers
+send each other, to work out how Web Connect talks. It is off by default, stops after 15 minutes
+or 64 MB, and lives in memory only, so a restart deletes it.
+
+- `/recording.txt` is the readable version. Logins and email addresses are hidden where they are
+  recognised, which is not a guarantee. Read it before you share it.
+- `/recording.zip` holds the untouched bytes, including account logins and scans. Don't share it.
+
+Set `UI_PASSWORD` if others can reach the web UI, because anyone who can open it can record.
+
 ## Security
 
 - Set `UI_PASSWORD` if other people use your network. Without it, anyone who can reach port 8088 can change the printer address.

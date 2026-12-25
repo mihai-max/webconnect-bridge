@@ -1,7 +1,10 @@
 """Run with: python -m unittest discover tests"""
+import gzip
 import http.client
+import io
 import json
 import os
+import random
 import re
 import socket
 import ssl
@@ -12,6 +15,7 @@ import threading
 import time
 import unittest
 import warnings
+import zipfile
 from unittest import mock
 
 TMP = tempfile.TemporaryDirectory()
@@ -19,6 +23,7 @@ os.environ.update(DATA_DIR=TMP.name, PRINTER_IP="", UI_PASSWORD="")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 warnings.simplefilter("ignore", DeprecationWarning)
 import app  # noqa: E402
+import recording  # noqa: E402
 from cryptography import x509  # noqa: E402
 from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
@@ -122,6 +127,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(app, "SESSIONS", app.Sessions()).start()
+        mock.patch.object(app, "RECORDER", app.Recorder()).start()
         app.save_cfg({"printer_ip": "", "watch_seconds": 120})
         app.PRINTER.update(ip="", state="unset", message="", checked_at=None)
 
@@ -288,9 +294,9 @@ class WebSecurity(Base):
     def test_password_protects_everything_but_health_and_login(self):
         mock.patch.object(app, "UI_PASSWORD", "pässword").start()
         self.assertEqual(self.req("GET", "/").getheader("Location"), "/login")
-        for path in ("/status.json", "/ca.pem", "/telnet.log", "/nope"):
+        for path in ("/status.json", "/ca.pem", "/telnet.log", "/recording.txt", "/recording.zip", "/nope"):
             self.assertEqual(self.req("GET", path).status, 401, path)
-        for path in ("/config", "/check", "/logout"):
+        for path in ("/config", "/check", "/logout", "/record", "/record/delete"):
             self.assertEqual(self.req("POST", path, {}).status, 401, path)
         for path in ("/healthz", "/login", "/style.css"):
             self.assertEqual(self.req("GET", path).status, 200, path)
@@ -344,6 +350,86 @@ class WebSecurity(Base):
         self.assertEqual(self.req("POST", "/config", "x" * 5000).status, 413)
         self.assertEqual(self.req("POST", "/config", "{}", Content_Length="-1").status, 413)
         self.assertEqual(app.cfg()["printer_ip"], "")
+
+    def test_recording_switch(self):
+        rec = app.RECORDER
+        self.assertFalse(rec.on)
+        self.assertIsNone(rec.open("http://x/"))
+        self.assertEqual(self.req("POST", "/record", {"on": "yes"}).status, 400)
+        self.assertEqual(self.req("POST", "/record", {"on": True}).status, 200)
+        self.assertTrue(json.loads(self.req("GET", "/status.json").body)["recording"]["on"])
+        c = rec.open("http://x.example/")
+        rec.add(c, "bytes_up", b"GET / HTTP/1.1\r\nAuthorization: Bearer verysecret1\r\n\r\n")
+        text = self.req("GET", "/recording.txt").body.decode()
+        self.assertIn("GET / HTTP/1.1", text)
+        self.assertNotIn("verysecret1", text)
+        raw = zipfile.ZipFile(io.BytesIO(self.req("GET", "/recording.zip").body))
+        self.assertIn(b"verysecret1", raw.read("001-x.example-sent.bin"))
+        self.req("POST", "/record", {"on": False})
+        rec.add(c, "bytes_up", b"late")
+        self.assertNotIn(b"late", c["bytes_up"])
+        self.req("POST", "/record/delete", {})
+        self.assertEqual(rec.status()["connections"], 0)
+        with mock.patch.object(recording, "RECORD_SECONDS", 0):
+            rec.start()
+            self.assertFalse(rec.on)
+
+    def test_recording_is_limited(self):
+        rec = app.RECORDER
+        rec.start()
+        c = rec.open("http://x/")
+        with mock.patch.object(recording, "MAX_BYTES", 10):
+            rec.add(c, "bytes_up", b"12345678")
+            rec.add(c, "bytes_up", b"12345678")
+        self.assertEqual((rec.bytes, rec.full, c["cut"]), (8, True, True))
+
+    def test_recording_hides_logins(self):
+        s = "S3cr3tValue"
+        for text in ("Cookie: a=%s; b=1", "X-Auth-Token: %s", '{"access_token": "%s"}', '{"a":{"refreshToken":"%s"}}',
+                     "/x?a=1&oauth_token=%s&b=2", "password=%s", "<SessionId>%s</SessionId>",
+                     '<ns:token type="x">%s</ns:token>', '<user pin="%s"/>', "<pwd><![CDATA[%s]]></pwd>",
+                     'Content-Disposition: form-data; name="token"\nContent-Type: text/plain\n\n%s\n', "x Bearer %s"):
+            self.assertNotIn(s, recording.redact(text % s), text)
+        self.assertNotIn("me@mail.example", recording.redact("to me@mail.example or me%40mail.example"))
+        self.assertIn('"pin": "[hidden', recording.redact('{"pin": "1234"}'))
+        for keep in ("shipping=fast", '{"status": "ok", "name": "Dropbox"}', "Content-Length: 12", "<name>Dropbox</name>"):
+            self.assertEqual(recording.redact(keep), keep)
+
+    def test_recording_reads_http(self):
+        gz = gzip.compress(b'{"menu": "Dropbox", "token": "abcdef"}')
+        stream = (b"HTTP/1.1 100 Continue\r\n\r\n"
+                  b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s" % (len(gz), gz)
+                  + b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
+                  b"HTTP/1.0 200 OK\r\n\r\nto the end")
+        got = recording.messages(stream, True)
+        self.assertEqual(len(got), 4)
+        self.assertIn('"menu": "Dropbox"', got[1])
+        self.assertNotIn("abcdef", got[1])
+        self.assertIn("Wikipedia", got[2])
+        self.assertIn("to the end", got[3])
+        form = (b'--B\r\nContent-Disposition: form-data; name="pin"\r\n\r\n98765\r\n--B\r\nContent-Disposition: form-data; '
+                b'name="file"; filename="scan.jpg"\r\n\r\n\xff\xd8\xff\xe0' + bytes(range(256)) * 20 + b"\r\n--B--\r\n")
+        up = (b"POST /up HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: %d\r\n\r\n%s"
+              b"GET /next HTTP/1.1\r\n\r\n" % (len(form), form))
+        got = recording.messages(up, False)
+        self.assertEqual(len(got), 2)
+        self.assertIn('filename="scan.jpg"', got[0])
+        self.assertIn("[JPEG, 5124 bytes", got[0])
+        self.assertNotIn("98765", got[0])
+
+    def test_recording_survives_garbage(self):
+        rnd = random.Random(1)
+        base = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Type: a; boundary=B\r\n\r\n5\r\n--B\r\n\r\n0\r\n\r\n"
+        for _ in range(1500):
+            data = bytearray(base * rnd.randint(1, 3))
+            for _ in range(rnd.randint(0, 8)):
+                data[rnd.randrange(len(data))] = rnd.randrange(256)
+            for response in (True, False):
+                recording.messages(bytes(data[:rnd.randrange(len(data))]), response)
+        start = time.monotonic()
+        for evil in ("token" * 13000, "eyJ" * 20000, "eyJa." * 12000, "a.b@" * 15000, "a-" * 30000, '"' * 50000, "a" * 60000, "name=\"token\"" * 4000, "<token " * 9000):
+            recording.redact(evil)
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_no_path_traversal(self):
         for path in ("/../app.py", "/web/../app.py", "/%2e%2e/app.py", "/ca.key", "/leaf.key", "/config.json"):
@@ -493,6 +579,7 @@ class Proxy(Base):
             c.set_ciphers(ciphers)
             c.minimum_version = c.maximum_version = ssl.TLSVersion.TLSv1
             return c.wrap_socket(s, server_hostname=host)
+        app.RECORDER.start()
         with client("ALL:@SECLEVEL=0") as t:
             t.sendall(b"hello")
             self.assertEqual(t.recv(100), b"HTTP/1.1 200 OK\r\n\r\necho:hello")
@@ -500,6 +587,10 @@ class Proxy(Base):
         summary = "moi.bwc.brother.com: 5 B sent, 29 B received, first answer HTTP 200"
         self.assertTrue(wait_for(lambda: summary in [e["text"] for e in app.EVENTS]), app.EVENTS[-3:])
         self.assertTrue(app.LINK["ok"])
+        kept, = app.RECORDER.snapshot()
+        app.RECORDER.stop()
+        self.assertEqual((kept["url"], kept["bytes_up"]), ("https://moi.bwc.brother.com", b"hello"))
+        self.assertTrue(kept["bytes_down"].endswith(b"echo:hello"))
         self.assertEqual((app.LINK["printer_tls"], app.LINK["upstream_tls"]), ("TLSv1", "TLSv1.3"))
         with self.assertRaises(ssl.SSLError):
             client("aNULL:@SECLEVEL=0")

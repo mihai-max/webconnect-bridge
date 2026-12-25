@@ -80,6 +80,8 @@ function render(s) {
   $("check").disabled = printer.state === "unset" || checking;
   text($("check"), checking ? "Checking printer" : "Check printer now");
 
+  renderRecording(s.recording, s.password);
+
   if (!dirty) {
     form.printer_ip.value = s.settings.printer_ip;
     form.watch_seconds.value = s.settings.watch_seconds;
@@ -94,6 +96,18 @@ function render(s) {
   if (traffic.blocked) parts.push(`${traffic.blocked} blocked`);
   text($("traffic"), `${parts.join(", ")} since the bridge started`);
   renderEvents(s.events);
+}
+
+function renderRecording(rec, password) {
+  $("record").checked = rec.on;
+  $("record-warning").hidden = password || !(rec.on || rec.connections);
+  $("record-actions").hidden = !rec.connections;
+  const amount = `${rec.connections} ${rec.connections === 1 ? "connection" : "connections"}, ${bytes(rec.bytes)}`;
+  const minutes = Math.ceil(rec.seconds_left / 60);
+  let line = rec.connections ? `Stopped. ${amount} recorded.` : "";
+  if (rec.on) line = `Recording for ${minutes} more ${minutes === 1 ? "minute" : "minutes"}. ${amount} so far.`;
+  if (rec.full) line += " It is full, so newer traffic is missing.";
+  text($("record-status"), line);
 }
 
 let shown = "";
@@ -188,6 +202,17 @@ $("check").addEventListener("click", async () => {
     message(problem(err), true);
   }
 });
+
+async function recordAction(path, body) {
+  try {
+    await post(path, body);
+    await refresh();
+  } catch (err) {
+    text($("record-status"), problem(err));
+  }
+}
+$("record").addEventListener("change", (e) => recordAction("/record", { on: e.target.checked }));
+$("record-delete").addEventListener("click", () => recordAction("/record/delete"));
 
 $("signout").addEventListener("click", async () => {
   try {

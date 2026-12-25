@@ -88,6 +88,19 @@
     </div>
     <p class="more"><a href="/telnet.log" target="_blank">Open the telnet log</a> to see what the bridge and the printer said to each other.</p>
   </section>
+
+  <section class="recording" aria-labelledby="h-recording">
+    <h2 id="h-recording">Traffic recording</h2>
+    <label class="switch"><input type="checkbox" role="switch" id="record"> Record decrypted traffic</label>
+    <p class="hint">Saves what the printer and the servers say to each other, including your scans and account logins. It stops after 15 minutes and is never written to disk.</p>
+    <p class="hint" id="record-warning" hidden>This page has no password, so anyone who can open it can read the recording. Delete it when you are done.</p>
+    <p id="record-status" role="status"></p>
+    <div class="actions" id="record-actions" hidden>
+      <a href="/recording.txt" target="_blank">Read it, with recognised logins hidden</a>
+      <a href="/recording.zip">Download everything, including logins</a>
+      <button id="record-delete" class="quiet" type="button">Delete recording</button>
+    </div>
+  </section>
 </main>
 
 <footer class="wrap">

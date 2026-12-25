@@ -39,6 +39,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from recording import Recorder
+
 # Old TLS and the odd serial numbers of 1990s root certificates are the point here.
 warnings.filterwarnings("ignore", message="ssl.TLSVersion.TLSv1 is deprecated")
 warnings.filterwarnings("ignore", message="Parsed a serial number")
@@ -257,7 +259,10 @@ def connect(addresses, port):
                 raise
 
 
-def relay(client, up):
+RECORDER = Recorder()
+
+
+def relay(client, up, record=None):
     """Copy both ways until either side is done, and return what was transferred.
 
     One thread does it all, because an ssl connection must not be read and written by two
@@ -286,6 +291,7 @@ def relay(client, up):
                         buf[dst] += d
                         STATS[key] += len(d)
                         total[key] += len(d)
+                        RECORDER.add(record, key, d)
                         if key == "bytes_down" and not total["answer"]:
                             m = re.match(rb"HTTP/1\.[01] (\d{3})", d)
                             total["answer"] = "HTTP " + m.group(1).decode() if m else "not HTTP"
@@ -361,7 +367,9 @@ def handle(conn, ctx):
             socks.append(up)
             up.sendall(head)
             note("HTTP %s" % target)
-            relay(conn, up)
+            record = RECORDER.open(target)
+            RECORDER.add(record, "bytes_up", head)
+            relay(conn, up, record)
             return
         host_ctx = context_for(host, ctx)
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -389,7 +397,7 @@ def handle(conn, ctx):
             return
         LINK.update(seen, ok=True, upstream_tls=up.version() or "")
         note("%s from the printer, %s to %s" % (LINK["printer_tls"], LINK["upstream_tls"], host))
-        done = relay(client, up)
+        done = relay(client, up, RECORDER.open("https://%s" % host))
         if not done["bytes_up"]:
             note("the printer left %s without asking for anything; it may not trust the certificate" % host, "error")
             recheck_soon()
@@ -946,10 +954,15 @@ class UI(BaseHTTPRequestHandler):
                 "now": time.time(), "uptime": int(time.time() - STATS["started"]),
                 "printer": PRINTER, "progress": PROGRESS, "link": LINK, "traffic": STATS, "events": list(EVENTS),
                 "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
-                "password": bool(UI_PASSWORD)})
+                "password": bool(UI_PASSWORD), "recording": RECORDER.status()})
         if path == "/telnet.log":
             return self._send(200, "Telnet log, times in UTC.  > sent   < received   * remark\n\n"
                               + ("\n".join(TELNET_LOG) or "Nothing yet. Save a printer address first.") + "\n")
+        if path == "/recording.txt":
+            return self._send(200, RECORDER.text())
+        if path == "/recording.zip":
+            return self._send(200, RECORDER.zip(), "application/zip",
+                              [("Content-Disposition", 'attachment; filename="webconnect-recording.zip"')])
         if path == "/ca.pem":
             with open(os.path.join(DATA, "ca.pem"), "rb") as f:
                 return self._send(200, f.read(), "application/x-pem-file",
@@ -997,6 +1010,20 @@ class UI(BaseHTTPRequestHandler):
             PRINTER["state"] = "checking"
             progress(0, "Starting the check")
             WAKE.set()
+            return self._json(200, {})
+        if self.path == "/record":
+            if not isinstance(form.get("on"), bool):
+                return self._json(400, {"error": "Send on as true or false."})
+            if form["on"]:
+                RECORDER.start()
+            else:
+                RECORDER.stop()
+            note("traffic recording %s" % ("started" if form["on"] else "stopped"))
+            return self._json(200, {})
+        if self.path == "/record/delete":
+            RECORDER.stop()
+            RECORDER.clear()
+            note("traffic recording deleted")
             return self._json(200, {})
         self._json(404, {"error": "Not found"})
 
