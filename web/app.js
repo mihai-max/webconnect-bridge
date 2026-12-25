@@ -37,7 +37,7 @@ function summary({ printer, link }) {
     return ["Add your printer to start", "Enter its IP address below. The bridge connects as soon as you save."];
   }
   if (printer.state === "checking") {
-    return [`Checking ${printer.ip}`, "This takes one to two minutes."];
+    return [`Checking ${printer.ip}`, "This can take up to two minutes."];
   }
   if (printer.state === "failed") return ["The printer needs attention", printer.message];
   if (link.ok === false) {
