@@ -297,6 +297,7 @@ class Job:
         self.whole = []             # PDFs that cannot be taken apart, sent as they are
         self.adding = "more"        # what the next upload is: more pages or back sides
         self.arrived = False        # something came in during this run of the scanner
+        self.asked = False          # the printer wanted to send something in this run
         self.remark = ""            # shown above the next question
         self.state = "open"         # open, sending, done
         self.result = "", ""        # title and text of the last screen
@@ -490,7 +491,7 @@ class Menu:
                     return read_screen(WAIT_KEY, "%swait/?job=%s&n=1" % (PREFIX, key))
                 if step == "scan":
                     job.name = "scan-%s" % printer_time(values.get(SYSTEM_DATE.encode(), b""))
-                job.arrived = False
+                job.arrived = job.asked = False
                 self.expect(job, SCAN_SECONDS)
             return scan_screen(key, job.chosen)
         if step == "choice":
@@ -508,6 +509,7 @@ class Menu:
                                       "This goes on without the printer. Look in Paperless in a few minutes.", job.back)
             return read_screen(WAIT_KEY, "%swait/?job=%s&n=%d" % (PREFIX, key, n))
         if step == "file":
+            job.asked = True
             size = re.search(rb"<FileSize>([0-9]{1,10})</FileSize>", body)
             if not size:
                 return message_screen("Paperless", "The printer did not say how large the scan is.", job.back)
@@ -524,15 +526,31 @@ class Menu:
         if step == "next":
             return commands("<IoContinueUloading>\n<Continue>Upload</Continue>\n</IoContinueUloading>")
         if step == "done":
+            code = self.scan_result(job, body)
             with job.lock:
                 have = job.whole or job.document and job.document.count
                 if job.state == "open" and not have:
-                    return message_screen("Not sent", "No scan arrived at the bridge.", job.back)
+                    return message_screen(
+                        "Nothing scanned", "The printer did not scan (code %s). Try again with the scan type Color." % code
+                        if code != "1" else "The printer reported success, but no scan arrived.", job.back)
                 if job.state == "open" and not job.whole and job.document:
                     return self.question(key, job, "" if job.arrived else "Nothing new was scanned")
                 self.send(job)
             return read_screen(WAIT_KEY, "%swait/?job=%s&n=1" % (PREFIX, key))
         return message_screen("Paperless", "Unknown step.", back)
+
+    def scan_result(self, job, body):
+        """The printer's own verdict on a run of the scanner; 1 means it went well."""
+        code = next(iter(re.findall(rb"<ErrorInfo>([^<]{1,20})</ErrorInfo>", body)), b"none").decode("latin-1")
+        failed = b"<ExecutableErr>true" in body
+        if code != "1" or failed or not job.arrived:
+            c = job.chosen
+            self.note("the printer ended the scan with code %s%s, %s. Settings: %s, %s dpi, %s, quality %s" % (
+                code, " and an error" if failed else "",
+                "after sending pages" if job.arrived else "after asking to send, but nothing arrived" if job.asked
+                else "without scanning", c["scanColor"], c["scanResolution"], c["scanGlassSize"], c["scanJpgQuality"]),
+                "error")
+        return code
 
     def upload(self, target, f, size):
         """Keep an uploaded scan until the printer says what to do with it."""

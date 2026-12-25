@@ -176,11 +176,12 @@ class Printer:
         self.form = self.menu(link(self.question, r'type="Submit" action="([^"]+)"'), self.values(pages=pages))
         self.job = self.follow(self.menu(link(self.form, r'type="Submit" action="([^"]+)"'), self.values(**settings)))
 
-    def run(self, pdf):
+    def run(self, pdf, code="1"):
         """One run of the scanner; returns the screen after it."""
         if pdf is not None:
             self.upload(pdf)
-        return self.follow(self.menu(link(self.job, "<JobFinAckUrl>(.*?)<"), "<x/>"))
+        return self.follow(self.menu(link(self.job, "<JobFinAckUrl>(.*?)<"),
+                                     "<JobDone><ErrorInfo>%s</ErrorInfo><ExecutableErr>false</ExecutableErr></JobDone>" % code))
 
     def upload(self, pdf):
         go = self.menu(link(self.job, "<FileInfoAckUrl>(.*?)<"), "<FileSize>%d</FileSize>" % len(pdf))
@@ -372,7 +373,18 @@ class ScanToPaperless(t.Base):
     def test_nothing_scanned_at_all(self):
         p = Printer(self)
         p.start()
-        self.assertIn("No scan arrived", p.run(None))
+        self.assertIn("no scan arrived", p.run(None))
+
+    def test_printer_that_refuses_to_scan(self):
+        p = Printer(self)
+        p.start(scanColor="BW")
+        self.assertIn("did not scan (code 42)", p.run(None, code="42"))
+        self.assertIn("code 42, without scanning. Settings: BW, 300 dpi, A4, quality Normal", app.EVENTS[-1]["text"])
+        p = Printer(self)
+        p.start()
+        app.EVENTS.clear()
+        p.choose(p.run(self.document(1)), "send")
+        self.assertFalse([e for e in app.EVENTS if "ended the scan" in e["text"]])      # quiet when all is well
 
     def test_scan_is_sent_when_nobody_answers(self):
         mock.patch.object(paperless, "ANSWER_SECONDS", 0.3).start()
