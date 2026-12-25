@@ -70,9 +70,9 @@ def old_root(cn="GlobalSign Root CA", days=9, pad=40):
 class FakePrinter:
     """Speaks just enough of the debug console: Dump and Modify on a block of memory."""
 
-    def __init__(self, ip, port, store=None, max_dump=0x8000, echo=False):
+    def __init__(self, ip, port, store=None, max_dump=0x8000):
         self.connections = 0
-        self.echo, self.commands, self.lose = echo, [], 0
+        self.commands = []
         self.max_dump = max_dump
         self.mem = bytearray(0x4000)
         store = store or old_root()
@@ -93,8 +93,6 @@ class FakePrinter:
         with conn, conn.makefile("rb") as f:
             for line in iter(lambda: self.line(f), None):
                 self.commands.append(line)
-                if self.echo:
-                    conn.sendall(line + b"\r\n")
                 m = re.match(rb"Dump (\w+) (\w+)", line)
                 if m:
                     a, n = int(m[1], 16) - LO, min(int(m[2], 16), self.max_dump)
@@ -102,9 +100,7 @@ class FakePrinter:
                         b"%08X: %s  ....\r\n" % (LO + i, b"".join(b"%02x " % x for x in self.mem[i:min(i + 16, a + n)]))
                         for i in range(a, a + n, 16)))
                 m = re.match(rb"Modify (\w+) (\w+) byte", line)
-                if m and self.lose:                 # a command that gets lost
-                    self.lose -= 1
-                elif m:
+                if m:
                     self.mem[int(m[1], 16) - LO] = int(m[2], 16)
 
     @staticmethod
@@ -137,7 +133,6 @@ class Base(unittest.TestCase):
         mock.patch.object(app, "PRINTER_BUSY", app.Busy()).start()
         mock.patch.object(app, "GATE", app.Gate()).start()
         mock.patch.object(app.Gate, "SETTLE", 0).start()
-        app.KNOWN.clear()
         app.write_private(app.CFG_PATH, b"{}")
         app.save_cfg({"printer_ip": "", "watch_seconds": 120})
         app.PRINTER.update(ip="", state="unset", message="", checked_at=None)
@@ -159,7 +154,6 @@ class Printer(Base):
     def setUp(self):
         super().setUp()
         mock.patch.object(app.Console, "_read", fast_read).start()
-        mock.patch.multiple(app.Console, IDLE=0.02, FIRST=0.05).start()
 
     def start_watcher(self):
         """The real loop, stopped at the end of the test."""
@@ -260,21 +254,6 @@ class Printer(Base):
         app.check_printer(self.ca)                                      # and that is enough
         self.assertFalse([e for e in app.EVENTS if "replacing" in e["text"]])
 
-    def test_store_with_unreadable_certificates(self):
-        """The set built into the printer: complete certificates that cannot be parsed here."""
-        odd = b"-----BEGIN CERTIFICATE-----\n" + b"A" * 1300 + b"\n-----END CERTIFICATE-----"
-        store = b"\n".join([odd, odd, old_root("Class 3"), odd]) + b"\n"
-        p, before, ca = self.check_once(store=store)
-        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
-        self.assertIn(ca, bytes(p.mem))
-        self.assertEqual(p.mem[0x103 + len(odd):0x103 + len(store)], before[0x103 + len(odd):0x103 + len(store)])
-        text = "\n".join(e["text"] for e in app.EVENTS)
-        self.assertIn("certificate store 1 of 1 at 0x4a600103: 4 certificates, WITHOUT the bridge certificate", text)
-
-        p, before, _ = self.check_once(store=odd + b"\n" + odd + b"\n")       # too few to be a store
-        self.assertEqual(app.PRINTER["state"], "failed")
-        self.assertEqual(bytes(p.mem), before)
-
     def test_a_lone_unknown_certificate_is_left_alone(self):
         p, before, _ = self.check_once(store=old_root("Something else"))
         self.assertEqual(app.PRINTER["state"], "failed")
@@ -322,91 +301,6 @@ class Printer(Base):
         p, before, _ = self.check_once(max_dump=0x800)
         self.assertIn("could not be read", app.PRINTER["message"])
         self.assertEqual(bytes(p.mem), before)
-
-    def test_memory_is_left_alone_while_the_printer_works(self):
-        a = FakePrinter("127.0.0.2", 0)
-        mock.patch.object(app, "TELNET_PORT", a.srv.getsockname()[1]).start()
-        mock.patch.object(app.Busy, "QUIET", 0.3).start()
-        app.save_cfg({"printer_ip": "127.0.0.2"})
-        with app.PRINTER_BUSY:
-            check = threading.Thread(target=app.check_printer, args=(self.ca,))
-            check.start()
-            time.sleep(0.8)
-            self.assertEqual(a.connections, 0)
-        check.join(20)
-        self.assertEqual((a.connections, app.PRINTER["state"]), (1, "patched"))
-
-        # work that starts in the middle of a check ends the check
-        app.PRINTER_BUSY.last = -99
-        dump = app.Console.dump
-
-        def interrupted(con, addr, size):
-            app.PRINTER_BUSY.open = 1
-            return dump(con, addr, size)
-        app.KNOWN.clear()
-        mock.patch.object(app.Console, "dump", interrupted).start()
-        mock.patch.dict(app.DEFAULTS, store_hi=LO + 0x10000).start()
-        app.WAKE.clear()
-        app.check_printer(self.ca)
-        self.assertTrue(app.WAKE.is_set())                      # and it is made up for later
-        self.assertEqual(app.PRINTER["state"], "patched")
-
-        # a connection that is never closed does not stop the checks for ever
-        mock.patch.object(app.Busy, "PATIENCE", 0.1).start()
-        before = a.connections
-        mock.patch.object(app.Console, "dump", dump).start()
-        app.check_printer(self.ca)
-        self.assertEqual(a.connections, before + 1)
-
-    def test_patch_after_a_download_does_not_wait(self):
-        app.GATE.downloaded()
-        with app.PRINTER_BUSY:
-            p, _, ca = self.check_once()
-            self.assertEqual(app.PRINTER["state"], "checking", app.PRINTER)
-            self.assertIn(ca, bytes(p.mem))
-            app.check_printer(self.ca)
-        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
-        self.assertFalse(app.GATE.allows())
-        p.mem[:] = bytes(len(p.mem))                        # switched off and on again
-        p.mem[0x103:0x103 + 1300] = old_root().ljust(1300, b"\n")
-        app.check_printer(self.ca)
-        self.assertTrue(app.GATE.allows())
-
-    def test_no_waiting_when_the_reply_is_complete(self):
-        """With the real pauses in place, a complete reply must not cost any."""
-        mock.patch.multiple(app.Console, IDLE=5, FIRST=5).start()
-        start = time.monotonic()
-        p, _, ca = self.check_once(echo=True)
-        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
-        self.assertIn(ca, bytes(p.mem))
-        self.assertLess(time.monotonic() - start, 20)
-
-    def test_lost_commands_are_written_again(self):
-        p = FakePrinter("127.0.0.2", 0)
-        p.lose = 3
-        mock.patch.object(app, "TELNET_PORT", p.srv.getsockname()[1]).start()
-        app.save_cfg({"printer_ip": "127.0.0.2"})
-        app.check_printer(self.ca)
-        self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
-        with open(self.ca, "rb") as f:
-            self.assertIn(f.read().strip(), bytes(p.mem))
-
-    def test_later_checks_only_look_where_it_was(self):
-        p, before, ca = self.check_once()
-
-        def dumps():
-            p.commands.clear()
-            app.check_printer(self.ca)
-            self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
-            return [c for c in p.commands if c.startswith(b"Dump")]
-        self.assertEqual(dumps(), [b"Dump 4A600103 %X" % len(ca)])
-        full = b"Dump 4A600000 2000"
-        for forget in (app.recheck_soon, lambda: p.mem.__setitem__(slice(None), before)):
-            forget()                                    # refused, switched off
-            self.assertIn(full, dumps())
-            self.assertNotIn(full, dumps())
-        self.assertEqual(self.req("POST", "/check", {}).status, 200)
-        self.assertIn(full, dumps())
 
     def test_unreachable_printer_is_reported(self):
         app.save_cfg({"printer_ip": "127.0.0.4"})

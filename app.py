@@ -709,7 +709,6 @@ def make_host_context(host):
 def recheck_soon():
     """The printer refused a certificate: it may have reloaded its own store."""
     GATE.refused()
-    KNOWN.clear()
     if PRINTER["state"] == "patched" and time.time() - (PRINTER["checked_at"] or 0) > 30:
         WAKE.set()
 
@@ -794,42 +793,11 @@ class Console:
             pass
         return out.decode("latin-1", "replace")
 
-    IDLE = 0.6                  # silence after which a reply counts as finished
-    FIRST = 1.5                 # patience until a reply has begun and is under way
-
-    def _read_until(self, finished):
-        """Read until finished(text) or, if that never comes, until the printer falls silent."""
-        out, start = "", time.monotonic()
-        last = start
-        self.s.settimeout(0.05)
-        try:
-            while len(out) < self.MAX_REPLY and time.monotonic() - start < 15:
-                try:
-                    d = self.s.recv(65536)
-                except TimeoutError:
-                    now = time.monotonic()
-                    if now - last >= self.IDLE and now - start >= self.FIRST:
-                        break
-                    continue
-                if not d:
-                    break
-                last = time.monotonic()
-                out += d.decode("latin-1")
-                if finished(out):
-                    break
-        except OSError:
-            pass
-        finally:
-            self.s.settimeout(0.6)
-        return out
-
     def dump(self, addr, size):
         command = "Dump %X %X" % (addr, size)
         self._log(">", command)
         self.s.sendall(command.encode() + b"\r")
-        # done as soon as the line with the last address is complete
-        end = re.compile(r"(?i)%08X:[^\n]*\n" % (addr + (size - 1) // 16 * 16))
-        buf = self._read_until(lambda text: end.search(text, max(0, len(text) - 70000)))
+        buf = self._read(0.9)
         out = bytearray()
         first, other = "", []
         for line in buf.split("\n"):
@@ -848,21 +816,16 @@ class Console:
         tlog("*", "%d of %d bytes received%s" % (len(out), size, "" if len(out) == size else ", INCOMPLETE"))
         return bytes(out)
 
-    def put(self, addr, data, done=0.0, share=1.0, careful=False):
+    def put(self, addr, data, done=0.0, share=1.0):
         """Write byte by byte; done and share place this write in the progress of all writes."""
-        sent, echo = 0, not careful
+        sent = 0
         tlog(">", "Modify %X ... byte (%d commands, one per byte)" % (addr, len(data)))
         for i in range(len(data)):
             self.s.sendall(("Modify %X %02x byte\r" % (addr + i, data[i])).encode())
             sent += 1
             if sent % 16 == 0:
                 progress(60 + 35 * (done + share * sent / len(data)), "Writing the certificate")
-                time.sleep(0.08)
-                if echo:                        # go on when the printer has repeated the last command
-                    last = "%X" % (addr + i)
-                    echo = last in self._read_until(lambda text: last in text.upper()).upper()
-                else:
-                    self._read(0.0)
+                time.sleep(0.08); self._read(0.0)
 
     def close(self):
         try:
@@ -911,10 +874,6 @@ def find_slots(blob, slot_name, ca):
             # Otherwise any root will do, since all of the printer's TLS ends at the bridge.
             # The one that expires first is the least likely to be missed.
             picks += sorted((f for f in readable if f[1]), key=lambda f: f[4])
-        if len(store) >= MIN_STORE:
-            # The set built into the printer has certificates too old to be read here.  They
-            # are complete all the same, so one of them will do.
-            picks += [f for f in store if f[4] is None]
         fit = next((f for f in picks if f[3] >= len(ca)), None)
         if fit:
             slots.append((fit[2], fit[3], fit[0]))
@@ -932,14 +891,13 @@ class Superseded(Exception):
     """The printer address changed, or the printer started to work, during a check."""
 
 
-def read_store(con, c, ip, polite):
+def read_store(con, c, ip):
     """The memory range that holds the store, and how many bytes could not be read."""
     blob, missing = b"", 0
     a, hi = c["store_lo"], c["store_hi"]
 
     def read(addr, n):
-        # never checked once writing has begun
-        if cfg()["printer_ip"] != ip or polite and PRINTER_BUSY:
+        if cfg()["printer_ip"] != ip:           # never checked once writing has begun
             raise Superseded
         d = con.dump(addr, n)
         return d if len(d) == n else None
@@ -963,8 +921,6 @@ def read_store(con, c, ip, polite):
 
 
 LAST_SCAN = ""
-# Where the certificate was last found or written: {"ip": ..., "places": [(address, length)]}
-KNOWN = {}
 
 
 def report_scan(stores, missing, lo):
@@ -984,29 +940,17 @@ def report_scan(stores, missing, lo):
             note(line)
 
 
-def patch_printer(c, ca_pem_path, polite=False):
+def patch_printer(c, ca_pem_path):
     ip = c["printer_ip"]
     with open(ca_pem_path, "rb") as f:
         ca = f.read().strip()
     con = Console(ip, c["telnet_password"], c["debug_code"])
     try:
-        # Usually it is still where it was, which takes a second to see instead of a full scan.
-        # After a download, a refusal or a manual check, everything is searched again.
-        if KNOWN.get("ip") == ip and not GATE.restoring:
-            if all(con.dump(addr, len(ca)) == ca for addr in KNOWN["places"]):
-                GATE.checked(was_missing=False)
-                return True, "The bridge certificate is installed."
-            tlog("*", "the certificate is not where it was, searching all of the memory")
-        KNOWN.clear()
-        blob, missing = read_store(con, c, ip, polite)
+        blob, missing = read_store(con, c, ip)
         slots, installed, small, stores = find_slots(blob, c["slot_name"], ca)
         report_scan(stores, missing, c["store_lo"])
-        if slots or installed:
-            GATE.checked(was_missing=bool(slots))
-        def places():
-            return [c["store_lo"] + m.start() for m in re.finditer(re.escape(ca), blob)]
         if not slots and installed:
-            KNOWN.update(ip=ip, places=places())
+            GATE.checked(was_missing=False)
             return True, "The bridge certificate is installed."
         if not slots and small:
             return False, "None of the printer's certificates is long enough to hold the bridge certificate."
@@ -1025,16 +969,12 @@ def patch_printer(c, ca_pem_path, polite=False):
             progress(60 + 35 * n / len(slots), "Writing the certificate")
             con.put(addr, new, n / len(slots), 1 / len(slots))
             ok = con.dump(addr, L) == new
-            if not ok:
-                note("the certificate did not arrive completely, writing it again slowly")
-                con.put(addr, new, n / len(slots), 1 / len(slots), careful=True)
-                ok = con.dump(addr, L) == new
             good = good and ok
             note("patched slot %#x (%d B): %s" % (addr, L, "verified" if ok else "MISMATCH"),
                  "info" if ok else "error")
         progress(98, "Verifying the certificate")
         if good:
-            KNOWN.update(ip=ip, places=places() + [c["store_lo"] + off for off, _, _ in slots])
+            GATE.checked(was_missing=True)
             return True, "The bridge certificate is installed."
         return False, "The certificate was written but did not read back correctly. Restart the printer."
     finally:
@@ -1051,16 +991,17 @@ def check_printer(ca_pem_path):
     if ip != PRINTER["ip"] or PRINTER["state"] == "unset":
         PRINTER.update(ip=ip, state="checking", message="", checked_at=None)
     before = PRINTER["state"], PRINTER["message"]
-    # A printer that is connected has the certificate, so the check can wait.
-    progress(1, "Waiting for the printer to finish its work")
-    # Right after a download it is known to be missing, and nothing works until it is back.
-    polite = not GATE.restoring and PRINTER_BUSY.wait()
-    if cfg()["printer_ip"] != ip:
-        WAKE.set()
-        return
+    # A printer that is connected has the certificate, so the check can wait, unless the
+    # certificate was just removed by a download and nothing works until it is back.
+    if not GATE.restoring:
+        progress(1, "Waiting for the printer to finish its work")
+        PRINTER_BUSY.wait()
+        if cfg()["printer_ip"] != ip:
+            WAKE.set()
+            return
     progress(2, "Connecting to the printer")
     try:
-        ok, msg = patch_printer(c, ca_pem_path, polite)
+        ok, msg = patch_printer(c, ca_pem_path)
     except Superseded:
         WAKE.set()
         return
@@ -1336,7 +1277,6 @@ class UI(BaseHTTPRequestHandler):
             if not cfg()["printer_ip"]:
                 return self._json(400, {"error": "Save the printer's address first."})
             PRINTER["state"] = "checking"
-            KNOWN.clear()
             progress(0, "Starting the check")
             WAKE.set()
             return self._json(200, {})
