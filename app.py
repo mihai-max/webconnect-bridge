@@ -235,9 +235,13 @@ class Gate:
     downloads would only remove it again, so they are blocked until the printer turns up
     without the certificate, refuses it, or Brother publishes another version."""
 
+    SETTLE = 8                  # seconds the printer gets to unpack a downloaded set
+    HOLD = 75                   # longest time a connection is held until the certificate is back
+
     def __init__(self):
         self.lock = threading.Lock()
         self.may = True
+        self.since = 0.0
         self.restoring = False      # the certificate is missing because of a download
         self.version = self.loaded = None
 
@@ -256,13 +260,23 @@ class Gate:
     def downloaded(self):
         with self.lock:
             self.may, self.restoring, self.loaded = False, True, self.version
+            self.since = time.monotonic()
 
     def checked(self, was_missing):
         """After a finished check: whether the certificate had to be written."""
         with self.lock:
-            if was_missing and not self.restoring:
-                self.may = True
-            self.restoring = False
+            if not self.restoring:
+                self.may = self.may or was_missing
+            elif not was_missing and time.monotonic() - self.since >= self.SETTLE:
+                # only a check that finds every copy in order ends it: the printer may
+                # still have been unpacking the new set during the one before
+                self.restoring = False
+
+    def hold(self):
+        """Wait until the certificate is back after a download; connecting earlier must fail."""
+        end = time.monotonic() + self.HOLD
+        while self.restoring and PRINTER["state"] != "failed" and time.monotonic() < end:
+            time.sleep(0.1)
 
     def refused(self):
         with self.lock:
@@ -272,11 +286,13 @@ class Gate:
 GATE = Gate()
 
 
-def http_body(data):
-    """Body of a complete, successful answer, else None."""
+def http_body(data, streaming=False):
+    """Body of a complete, successful answer, else None; streaming if more may follow."""
     head, end, body = data.partition(b"\r\n\r\n")
     length = re.search(rb"(?im)^content-length:\s*(\d{1,9})\s*$", head)
     if not end or not re.match(rb"HTTP/1\.[01] 200\b", head) or length and len(body) < int(length[1]):
+        return None
+    if streaming and not length:
         return None
     return body
 
@@ -371,6 +387,7 @@ class Tally:
         self.total = {"bytes_up": 0, "bytes_down": 0, "answer": ""}
         self.keep = False           # collect the answer, for the small certificate set files
         self.got = b""
+        self.complete = None        # called once with the whole body
 
     def add(self, key, d):
         STATS[key] += len(d)
@@ -378,9 +395,18 @@ class Tally:
         RECORDER.add(self.record, key, d)
         if self.keep and key == "bytes_down" and len(self.got) < 4 << 20:
             self.got += d
+            self.finish(streaming=True)
         if key == "bytes_down" and not self.total["answer"]:
             m = re.match(rb"HTTP/1\.[01] (\d{3})", d)
             self.total["answer"] = "HTTP " + m.group(1).decode() if m else "not HTTP"
+
+    def finish(self, streaming=False):
+        """Report the body as soon as it is there: the connection may stay open long after."""
+        if self.complete:
+            body = http_body(self.got, streaming)
+            if body is not None:
+                complete, self.complete = self.complete, None
+                complete(body)
 
     def up(self, d):
         self.add("bytes_up", d)
@@ -485,6 +511,21 @@ class Busy:
 PRINTER_BUSY = Busy()
 
 
+def seen_version(body):
+    if 0 < len(body) < 100:
+        GATE.saw_version(body.strip())
+
+
+def downloaded(body):
+    if body:
+        GATE.downloaded()
+        note("the printer loaded a new certificate set, so the bridge certificate is put back now")
+        if cfg()["printer_ip"]:
+            PRINTER["state"] = "checking"
+            progress(0, "Putting the certificate back")
+            WAKE.set()
+
+
 class NoUpstream(Exception):
     """The server the printer asked for cannot be reached; already logged."""
 
@@ -534,18 +575,16 @@ def handle(conn, ctx):
             tally = Tally(RECORDER.open(target))
             tally.up(head)
             tally.keep = "/certset/" in unquote(url.path).lower()
+            if tally.keep:
+                tally.complete = downloaded if is_certset_download(url.path) else seen_version
             relay(conn, up, tally)
-            body = http_body(tally.got) if tally.keep else None
-            if body and is_certset_download(url.path):
-                GATE.downloaded()
-                note("the printer loaded a new certificate set, so the bridge certificate is put back now")
-                if PRINTER["state"] == "patched":
-                    PRINTER["state"] = "checking"
-                WAKE.set()
-            elif body and len(body) < 100:
-                GATE.saw_version(body.strip())
+            tally.finish()
             return
         host_ctx = context_for(host, ctx)
+        if GATE.restoring:
+            started = time.monotonic()
+            GATE.hold()
+            note("held the printer's connection for %d s until the certificate was back" % (time.monotonic() - started))
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         try:
             client = host_ctx.wrap_socket(conn, server_side=True)
@@ -1036,8 +1075,12 @@ def check_printer(ca_pem_path):
         WAKE.set()
         return
     state = "patched" if ok else "failed"
+    if ok and GATE.restoring:                   # look once more when the printer has settled
+        state, msg = "checking", before[1]
+        time.sleep(1)
+        WAKE.set()
     PRINTER.update(state=state, message=msg, checked_at=time.time())
-    if (state, msg) != before:                  # log changes, not every repeat
+    if (state, msg) != before and state != "checking":                  # log changes, not every repeat
         note("%s: %s" % (ip, msg), "info" if ok else "error")
 
 

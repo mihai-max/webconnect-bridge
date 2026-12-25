@@ -136,6 +136,7 @@ class Base(unittest.TestCase):
         mock.patch.object(app, "RECORDER", app.Recorder()).start()
         mock.patch.object(app, "PRINTER_BUSY", app.Busy()).start()
         mock.patch.object(app, "GATE", app.Gate()).start()
+        mock.patch.object(app.Gate, "SETTLE", 0).start()
         app.KNOWN.clear()
         app.write_private(app.CFG_PATH, b"{}")
         app.save_cfg({"printer_ip": "", "watch_seconds": 120})
@@ -361,6 +362,9 @@ class Printer(Base):
         app.GATE.downloaded()
         with app.PRINTER_BUSY:
             p, _, ca = self.check_once()
+            self.assertEqual(app.PRINTER["state"], "checking", app.PRINTER)
+            self.assertIn(ca, bytes(p.mem))
+            app.check_printer(self.ca)
         self.assertEqual(app.PRINTER["state"], "patched", app.PRINTER)
         self.assertFalse(app.GATE.allows())
         p.mem[:] = bytes(len(p.mem))                        # switched off and on again
@@ -397,8 +401,8 @@ class Printer(Base):
             return [c for c in p.commands if c.startswith(b"Dump")]
         self.assertEqual(dumps(), [b"Dump 4A600103 %X" % len(ca)])
         full = b"Dump 4A600000 2000"
-        for forget in (app.recheck_soon, app.GATE.downloaded, lambda: p.mem.__setitem__(slice(None), before)):
-            forget()                                    # refused, new set loaded, switched off
+        for forget in (app.recheck_soon, lambda: p.mem.__setitem__(slice(None), before)):
+            forget()                                    # refused, switched off
             self.assertIn(full, dumps())
             self.assertNotIn(full, dumps())
         self.assertEqual(self.req("POST", "/check", {}).status, 200)
@@ -660,6 +664,7 @@ class Proxy(Base):
                 c.close()
         threading.Thread(target=serve, daemon=True).start()
         mock.patch.object(app, "connect", lambda *a: socket.create_connection(addr)).start()
+        app.save_cfg({"printer_ip": "127.0.0.2"})
         for path, woken in ((b"ver", False), (b"certfile", True)):
             app.PRINTER["state"] = "patched"
             app.WAKE.clear()
@@ -699,6 +704,7 @@ class Proxy(Base):
         self.assertFalse(get(b"certfile"))
         app.GATE.refused()                                  # expected until it is patched again
         app.GATE.checked(was_missing=True)                  # patched because of the download
+        self.assertTrue(app.GATE.restoring)                 # one more look is needed
         self.assertFalse(get(b"certfile"))
         app.GATE.checked(was_missing=False)
         self.assertFalse(get(b"certfile"))
@@ -707,6 +713,7 @@ class Proxy(Base):
         self.assertTrue(get(b"certfile"))
         self.assertFalse(get(b"certfile"))
         app.GATE.checked(was_missing=True)
+        app.GATE.checked(was_missing=False)
         app.GATE.refused()                                  # patched, but the printer does not agree
         self.assertTrue(get(b"certfile"))
         app.GATE.checked(was_missing=True)
@@ -715,6 +722,41 @@ class Proxy(Base):
         get(b"ver")
         self.assertTrue(get(b"certfile"))
         self.assertFalse(get(b"certfile"))
+
+    def test_connection_is_held_until_the_certificate_is_back(self):
+        """Download and next connection come within a second, on a download connection left open."""
+        web = socket.create_server(("127.0.0.1", 0))
+        addr = web.getsockname()
+        held = []
+
+        def serve():
+            c, _ = web.accept()
+            c.recv(500)
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n" + b"x" * 5000)
+            held.append(c)                                      # stays open
+        threading.Thread(target=serve, daemon=True).start()
+        mock.patch.object(app, "connect", lambda *a: socket.create_connection(addr)).start()
+        app.save_cfg({"printer_ip": "127.0.0.2"})
+        app.PRINTER.update(state="patched")
+        app.WAKE.clear()
+        s, _ = self.ask(b"GET http://cu.bwc.brother.com/certset/certfile HTTP/1.1\r\n\r\n")
+        self.assertTrue(app.WAKE.wait(2))                       # noticed although nothing was closed
+        tls = socket.create_connection(("127.0.0.1", self.proxy_port), 5)
+        tls.sendall(b"CONNECT moi.bwc.brother.com:443 HTTP/1.1\r\n\r\n")
+        tls.settimeout(0.7)
+        with self.assertRaises(TimeoutError):
+            tls.recv(100)
+        app.GATE.checked(was_missing=True)
+        app.GATE.checked(was_missing=False)
+        tls.settimeout(5)
+        self.assertIn(b"200", tls.recv(100))
+        # a printer that cannot be patched is not kept waiting
+        app.GATE.downloaded()
+        app.PRINTER["state"] = "failed"
+        s2, reply = self.ask(b"CONNECT moi.bwc.brother.com:443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"200", reply)
+        for x in (s, s2, tls, *held):
+            x.close()
 
     def test_restricted_to_listed_hosts(self):
         mock.patch.object(app, "PROXY_ALLOW", ["brother.com"]).start()
