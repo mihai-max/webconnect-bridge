@@ -16,6 +16,7 @@ What it does
 
 No crypto is done "by hand": TLS is Python's ssl, the CA/leaf is `cryptography`.
 """
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -88,6 +89,11 @@ UI_HOSTS = _csv("UI_HOSTS", "")
 # Brother's certificate set overwrites the bridge's certificate: "auto" lets the printer
 # download it once whenever it needs it, "1" never and "0" always.
 BLOCK_CERTSET = os.environ.get("BLOCK_CERTSET", "auto").strip().lower()
+# Serve the printer a certificate set that already contains the bridge CA, so it installs
+# it itself and it survives a power-off.  "0"/"off" falls back to patching RAM only.
+SERVE_CERTSET = os.environ.get("SERVE_CERTSET", "1").strip().lower() not in ("0", "false", "no", "off")
+CERTSET_VER = os.environ.get("CERTSET_VER", "").strip()        # "" means Brother's version + 1
+CERTSET_HOST = "cu.bwc.brother.com"
 # Domains the proxy will connect to, subdomains included.  "*" is any internet host.
 PROXY_ALLOW = _csv("PROXY_ALLOW", "brother.com,brother.co.jp,*")
 
@@ -295,6 +301,79 @@ def http_body(data, streaming=False):
     if streaming and not length:
         return None
     return body
+
+
+# --------------------------------------------------------- served certset -----
+CERTSET = {"version": None, "json": None, "built": 0.0, "error": ""}
+CERTSET_LOCK = threading.Lock()
+ANCHOR = "Starfield Services Root"              # the root moi.bwc.brother.com chains to
+CERT_RE = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\n?", re.S)
+
+
+def build_certset():
+    """Brother's root bundle with the bridge CA in place of the Starfield Services root,
+    the version bumped, Brother's signature kept.  The printer stores this, so the bridge
+    CA is trusted after a reboot without any RAM patch.  Needs the bridge's own internet."""
+    import urllib.request
+    base = "http://%s/certset/" % CERTSET_HOST
+    ver = urllib.request.urlopen(base + "ver", timeout=10).read().decode("latin-1").strip()
+    # v2 is the plaintext form: {"version", "data": base64 PEM bundle, "signature"}
+    j = json.loads(urllib.request.urlopen(base + "v2/certfile", timeout=25).read())
+    data = base64.b64decode(j["data"])
+    with open(os.path.join(DATA, "ca.pem"), "rb") as f:
+        ours = f.read().strip() + b"\n"
+    old = None
+    for cert in CERT_RE.findall(data):
+        try:
+            if ANCHOR in x509.load_pem_x509_certificate(cert).subject.rfc4514_string():
+                old = cert
+                break
+        except Exception:
+            continue
+    if old is None:
+        raise RuntimeError("anchor certificate not found in Brother's bundle")
+    newdata = data.replace(old, ours if len(ours) >= len(old) else ours + b"\n" * (len(old) - len(ours)))
+    version = CERTSET_VER or str(int(ver) + 1)
+    out = {"version": version, "data": base64.b64encode(newdata).decode(), "signature": j["signature"]}
+    CERTSET.update(version=version, json=json.dumps(out, indent=2).encode(), built=time.time(), error="")
+    note("built our certificate set v%s from Brother's v%s (%d roots)"
+         % (version, ver, len(CERT_RE.findall(newdata))))
+
+
+def certset_get():
+    """The built set, or None if it could not be built (then the request is passed through)."""
+    with CERTSET_LOCK:
+        if CERTSET["json"] is None:
+            try:
+                build_certset()
+            except Exception as e:
+                CERTSET["error"] = clean(repr(e), 160)
+                note("could not build our certificate set, passing the printer's request through: %s"
+                     % CERTSET["error"], "error")
+                return None
+        return CERTSET
+
+
+def serve_certset(conn, path, count):
+    """Answer /certset/ver and /certset/certfile with our own set. Returns True if handled."""
+    cs = certset_get()
+    if not cs:
+        return False
+    if path.endswith("/certset/ver"):
+        body, ctype = cs["version"].encode(), b"text/plain"
+    elif "/certset/" in path and "certfile" in path:
+        body, ctype = cs["json"], b"application/json"
+        GATE.downloaded()                       # also restore the RAM patch as a safety net
+        if cfg()["printer_ip"] and PRINTER["state"] == "patched":
+            PRINTER["state"] = "checking"
+        WAKE.set()
+    else:
+        return False
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+                 b"Connection: close\r\n\r\n%s" % (ctype, len(body), body))
+    count(body)
+    note("served our certificate set: %s (%d B)" % (path, len(body)))
+    return True
 
 
 def is_certset_download(path):
@@ -552,6 +631,11 @@ def handle(conn, ctx):
             host, port = url.hostname, url.port or (443 if tunnel else 80)
         except ValueError:
             host, port = None, 0
+        if not tunnel and host == CERTSET_HOST and "/certset/" in url.path and SERVE_CERTSET:
+            tally = Tally(RECORDER.open(target))
+            tally.up(head)
+            if serve_certset(conn, url.path, tally.down):
+                return
         if not tunnel and host and is_certset_download(url.path) and not GATE.allows():
             note("kept the printer's certificates: blocked %s" % target)
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -1221,6 +1305,7 @@ class UI(BaseHTTPRequestHandler):
                 "printer": PRINTER, "progress": PROGRESS, "link": LINK, "traffic": STATS, "events": list(EVENTS),
                 "settings": {k: c[k] for k in ("printer_ip", "watch_seconds", "proxy_port")},
                 "password": bool(UI_PASSWORD),
+                "certset": {"serving": SERVE_CERTSET, "version": CERTSET["version"], "error": CERTSET["error"]},
                 "paperless": {"url": c["paperless_url"], "ready": PAPERLESS.enabled(),
                               "people": [{"id": p.id, "name": p.name} for p in paperless_settings()[1]]},
                 "ai": {"provider": ai.provider, "model": ai.model, "url": ai.url, "key": bool(ai.key)}, "recording": RECORDER.status()})

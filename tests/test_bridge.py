@@ -547,6 +547,7 @@ class Proxy(Base):
         self.assertTrue(wait_for(lambda: dial.call_count == 2))
 
     def test_new_certificate_set_starts_a_check(self):
+        mock.patch.object(app, "SERVE_CERTSET", False).start()  # fallback gate path
         web = socket.create_server(("127.0.0.1", 0))
         addr = web.getsockname()
 
@@ -569,6 +570,7 @@ class Proxy(Base):
             self.assertEqual(app.PRINTER["state"], "checking" if woken else "patched")
 
     def test_certificate_set_is_let_through_once(self):
+        mock.patch.object(app, "SERVE_CERTSET", False).start()  # fallback gate path
         version, whole = [b"22"], [True]
         web = socket.create_server(("127.0.0.1", 0))
         addr = web.getsockname()
@@ -651,6 +653,53 @@ class Proxy(Base):
         self.assertIn(b"200", reply)
         for x in (s, s2, tls, *held):
             x.close()
+
+    def test_builds_our_certset_from_brothers(self):
+        import base64, json, urllib.request
+        bundle = b"\n".join([old_root("GlobalSign Root CA"),
+                             old_root("Starfield Services Root Certificate Authority"),
+                             old_root("DigiCert Global Root")]) + b"\n"
+        served = json.dumps({"version": "22", "data": base64.b64encode(bundle).decode(), "signature": "SIG"})
+
+        class Fake:
+            def __init__(self, data): self.data = data
+            def read(self): return self.data
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+        def fake_open(url, timeout=0):
+            return Fake(b"22" if url.endswith("/ver") else served.encode())
+        mock.patch.object(urllib.request, "urlopen", fake_open).start()
+        mock.patch.object(app, "CERTSET", {"version": None, "json": None, "built": 0.0, "error": ""}).start()
+        app.build_certset()
+        out = json.loads(app.CERTSET["json"])
+        self.assertEqual((out["version"], out["signature"]), ("23", "SIG"))
+        data = base64.b64decode(out["data"])
+        subs = [x509.load_pem_x509_certificate(c).subject.rfc4514_string() for c in app.CERT_RE.findall(data)]
+        self.assertTrue(any("WebConnect Bridge" in s for s in subs))     # our CA is in it
+        self.assertFalse(any("Starfield Services Root" in s for s in subs))  # it replaced the anchor
+        self.assertTrue(any("GlobalSign" in s for s in subs))            # the rest is untouched
+
+    def test_serves_our_certset_to_the_printer(self):
+        mock.patch.object(app, "CERTSET", {"version": "23", "json": b'{"version":"23"}', "built": 1.0, "error": ""}).start()
+        mock.patch.object(app, "SERVE_CERTSET", True).start()
+        app.save_cfg({"printer_ip": "1.2.3.4"})
+        app.PRINTER.update(state="patched")
+        app.WAKE.clear()
+        dial = mock.patch.object(app, "connect", side_effect=OSError("should not dial out")).start()
+        s, reply = self.ask(b"GET http://cu.bwc.brother.com/certset/ver HTTP/1.0\r\n\r\n")
+        s.close()
+        self.assertIn(b"200", reply); self.assertTrue(reply.rstrip().endswith(b"23"))
+        s, reply = self.ask(b"GET http://cu.bwc.brother.com/certset/certfile HTTP/1.0\r\n\r\n")
+        s.close()
+        self.assertIn(b'{"version":"23"}', reply)
+        self.assertTrue(app.WAKE.wait(2))                                 # also re-checks the RAM patch
+        self.assertEqual(app.PRINTER["state"], "checking")
+        dial.assert_not_called()                                          # never forwarded to Brother
+        # when serving is off, it is forwarded as before
+        mock.patch.object(app, "SERVE_CERTSET", False).start()
+        s, reply = self.ask(b"GET http://cu.bwc.brother.com/certset/ver HTTP/1.0\r\n\r\n")
+        s.close()
+        self.assertTrue(dial.called)
 
     def test_restricted_to_listed_hosts(self):
         mock.patch.object(app, "PROXY_ALLOW", ["brother.com"]).start()

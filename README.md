@@ -45,7 +45,9 @@ Then on the printer: **Network → Protocol → Proxy** → point it at `<host>:
 | `UI_PORT` | `8088` | web UI port |
 | `PROXY_PORT` | `8080` | port the printer uses as its proxy |
 | `PROXY_ALLOW` | `brother.com,brother.co.jp,*` | domains the proxy connects to, subdomains included; `*` is any internet host |
-| `BLOCK_CERTSET` | `auto` | when the printer may download Brother's certificate set, which overwrites the bridge's certificate. `auto`: once whenever it needs it, `1`: never, `0`: always |
+| `SERVE_CERTSET` | `1` | serve the printer a certificate set that already contains the bridge CA, so it installs it itself and it survives a power-off; `0` falls back to patching memory only |
+| `CERTSET_VER` | empty | version to serve; empty means Brother's current version + 1 |
+| `BLOCK_CERTSET` | `auto` | only used when `SERVE_CERTSET` is off: `auto` lets one download through after the printer needs it, `1` never, `0` always |
 | `UI_HOSTS` | empty | extra host names the UI may be opened under when no password is set |
 | `TELNET_PASSWORD` | `access` | the printer's telnet password |
 
@@ -133,7 +135,10 @@ Set `UI_PASSWORD` if others can reach the web UI, because anyone who can open it
 
 1. Container starts, generates `WebConnect Bridge Root CA` + a leaf for `moi.bwc.brother.com`, starts the proxy.
 2. The watcher patches the printer: the decrypted `/certset/certfile` bundle lives as one PEM string in SDRAM and is what the TLS client actually validates against. One root slot is replaced with our CA, keeping the string length identical so nothing shifts.
-3. The printer asks for `/certset/ver` and downloads `/certset/certfile` if its own set is older, for example after it was switched off. That overwrites the bridge's certificate, so the bridge puts it back right away and blocks further downloads. It allows the next one when the printer turns up without the certificate or refuses it, or when Brother has a newer set. Web Connect can fail once with `06` in between.
+3. The printer asks for `/certset/ver` and `/certset/certfile`. By default the bridge answers with
+   its own set: Brother's roots with the bridge CA in place of the Starfield Services root, the
+   version bumped so the printer downloads and stores it. The bridge CA is then a trusted root on
+   the printer and stays trusted after a reboot. The memory patch over telnet remains as a backup.
 4. TLS handshake: bridge presents `CN=moi.bwc.brother.com`, chain to a CA now present in the cached set → accepted → HTTP flows to Brother.
 
 If the printer later shows `06` again (it rebooted and reloaded the genuine store),
